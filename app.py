@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-# 依赖：os/re/sys/time 基础库，requests 取出口 IP，seleniumbase 驱动浏览器。
-# 旧登录方式相关的 json / subprocess / urllib 均已随代码删除。
+# 依赖：os/re/sys/time 基础库，requests 取出口 IP，subprocess 调 xdotool 点击验证码，
+# seleniumbase 驱动浏览器。
+# 旧登录方式相关的 json / urllib 已随代码删除。
 # datetime 用于日期合理性校验（_is_plausible_date），勿删。
-import os, re, sys, time, requests
+import os, re, sys, time, requests, subprocess
 from datetime import datetime
 from seleniumbase import SB
 
@@ -108,6 +109,115 @@ def wait_turnstile_token(sb, timeout=10) -> str:
             return tok
         sb.sleep(1)
     return ""
+
+
+# ── Turnstile 坐标点击（2026-12-16 借上游方案）──
+# 实测：sb.uc_gui_click_captcha() 在「续期弹窗」里点不中 ——
+#   #109 跑满 90 秒等待，续期按钮始终 disabled，最后失败。
+# 上游 eooce 的成功做法是：找出 challenges.cloudflare.com 的 iframe，
+#   按它的 getBoundingClientRect() 算坐标，换算成屏幕绝对坐标，
+#   再用 xdotool 发「真实鼠标移动+点击」——对 Shadow DOM / iframe 都有效。
+# 本机 renew.yml 的依赖里已经有 xdotool，直接可用。
+TS_COORDS_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput() {
+    var el = document.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var hit = findWidget(document) || boxFromTokenInput();
+var out = null;
+if (hit) {
+    var hr = hit.getBoundingClientRect();
+    out = {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+}
+return out;
+"""
+
+
+def _turnstile_click_coords(sb, locate_timeout=10):
+    """拿到 Turnstile 控件的相对坐标 (cx, cy)；找不到返回 None。"""
+    deadline = time.time() + locate_timeout
+    while time.time() < deadline:
+        try:
+            c = sb.execute_script(TS_COORDS_JS)
+            if c and isinstance(c, dict) and "cx" in c and "cy" in c:
+                return c
+        except Exception:
+            pass
+        time.sleep(1)
+    return None
+
+
+def click_turnstile_by_xdotool(sb) -> bool:
+    """用 xdotool 发真实鼠标点击 Turnstile 控件的复选框（上游 eooce 同款）。"""
+    c = _turnstile_click_coords(sb, locate_timeout=10)
+    if not c:
+        print("⚠️ 未找到 Turnstile 控件（iframe/ .cf-turnstile）")
+        return False
+
+    try:
+        # 相对坐标 → 屏幕绝对坐标。浏览器窗口在虚拟屏上的位置由 screenX/screenY 给出；
+        # outerHeight - innerHeight 是浏览器自身的工具栏高度，需要补上。
+        wi = sb.execute_script(
+            "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
+            " window.outerHeight + '|' + window.innerHeight;"
+        )
+        parts = str(wi).split("|")
+        sx, sy = int(parts[0] or 0), int(parts[1] or 0)
+        bar = int(parts[2] or 800) - int(parts[3] or 768)
+        ax = int(c["cx"]) + sx
+        ay = int(c["cy"]) + sy + bar
+
+        print(f"🖱️ 用 xdotool 点击 Turnstile ({ax}, {ay})")
+        # 先激活 Chrome 窗口：不激活的话，鼠标事件可能落到别的窗口上
+        # （xvfb 里通常只有一个窗口，但保险起见照上游做法执行）
+        for cls in ("chrome", "chromium", "Chromium", "google-chrome"):
+            try:
+                r = subprocess.run(
+                    ["xdotool", "search", "--onlyvisible", "--class", cls],
+                    capture_output=True, text=True, timeout=3)
+                wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+                if wids:
+                    subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                                   timeout=3, stderr=subprocess.DEVNULL)
+                    time.sleep(0.2)
+                    break
+            except Exception:
+                pass
+        for cmd in (
+            ["xdotool", "mousemove", "--sync", str(ax), str(ay)],
+            ["xdotool", "click", "1"],
+        ):
+            try:
+                subprocess.run(cmd, timeout=3, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        time.sleep(2)
+        return True
+    except Exception as e:
+        print(f"⚠️ xdotool 坐标点击失败: {e}")
+        return False
 
 
 # 获取当前出口ip
@@ -321,12 +431,14 @@ def main():
                 # 实测 2026-11-13 16:52：即使一句 token 都读不到，登录依然成功到达账单页。
                 # 说明本站 Turnstile 并不依赖 cf-turnstile-response 这个字段 ——
                 # token 只能当参考信号，绝不能当提交前的硬门槛，否则自己把自己卡死。
+                # 点击方法统一改用 xdotool 坐标点击（主力）+ uc_gui_click_captcha（兜底）。
                 tok = wait_turnstile_token(sb, timeout=8)
                 if not tok:
-                    try:
-                        sb.uc_gui_click_captcha()
-                    except Exception as e:
-                        print(f"⚠️ 点击登录页验证框失败: {e}")
+                    if not click_turnstile_by_xdotool(sb):
+                        try:
+                            sb.uc_gui_click_captcha()
+                        except Exception as e:
+                            print(f"⚠️ 点击登录页验证框失败: {e}")
                     tok = wait_turnstile_token(sb, timeout=10)
                 if tok:
                     print(f"✅ Turnstile token 就绪（{tok[:10]}… 长度 {len(tok)}）")
@@ -476,10 +588,27 @@ def main():
                         print(f"✅ 续期按钮已可点（第 {attempt} 次点击后），验证通过")
                         break
                     attempt += 1
+                    # 主力：xdotool 真实鼠标坐标点击（上游同款，能穿透 iframe）
+                    clicked = False
                     try:
-                        sb.uc_gui_click_captcha()
+                        clicked = click_turnstile_by_xdotool(sb)
                     except Exception as e:
-                        print(f"⚠️ 第 {attempt} 次点击验证框出错: {e}")
+                        print(f"⚠️ 第 {attempt} 次 xdotool 点击出错: {e}")
+                    # 兜底：SeleniumBase 的两条点击路径都试一下
+                    # （它们在弹窗里常因 _on_a_cf_turnstile_page 判定失败而空转，
+                    #   但换个页面结构或版本可能有效，保留无妨）
+                    if not clicked:
+                        try:
+                            sb.uc_gui_click_captcha()
+                            print(f"↩️ 第 {attempt} 次改用 uc_gui_click_captcha")
+                        except Exception as e:
+                            print(f"⚠️ 第 {attempt} 次 uc_gui_click_captcha 出错: {e}")
+                        try:
+                            if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+                                sb.cdp.click_captcha()
+                                print(f"↩️ 第 {attempt} 次改用 cdp.click_captcha")
+                        except Exception as e:
+                            print(f"⚠️ 第 {attempt} 次 cdp.click_captcha 出错: {e}")
                     # 点完等 10 秒，再回轮询（对齐上游 10s + 随机抖动）
                     time.sleep(10)
                     if time.time() >= deadline:
