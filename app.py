@@ -2,8 +2,10 @@
 # -*- coding: utf-8 -*-
 
 # 依赖：os/re/sys/time 基础库，requests 取出口 IP，seleniumbase 驱动浏览器。
-# 旧登录方式相关的 json / subprocess / urllib 及 datetime 均已随代码删除。
+# 旧登录方式相关的 json / subprocess / urllib 均已随代码删除。
+# datetime 用于日期合理性校验（_is_plausible_date），勿删。
 import os, re, sys, time, requests
+from datetime import datetime
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -152,25 +154,43 @@ _MONTHS = {m: i for i, m in enumerate(
 
 
 def normalize_date(date_str: str) -> str:
-    """把各种日期写法统一成 YYYY/MM/DD；认不出的原样返回。"""
+    """把各种日期写法统一成 YYYY/MM/DD；不合法返回 None（绝不返回垃圾值）。"""
     s = (date_str or "").strip()
     # 13 Nov 2026 / 13 November 2026
     m = re.match(r"(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})", s)
     if m:
         mon = _MONTHS.get(m.group(2)[:3].lower())
         if mon:
-            return f"{m.group(3)}/{mon:02d}/{int(m.group(1)):02d}"
+            cand = f"{m.group(3)}/{mon:02d}/{int(m.group(1)):02d}"
+            return cand if _is_plausible_date(cand) else None
     # 11/13/2026、2026/11/13、2026-11-13
     parts = re.split(r"[/-]", re.sub(r"\s+", "", s))
     if len(parts) == 3:
         try:
             if len(parts[0]) == 4:          # YYYY/MM/DD
-                return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
+                cand = f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
+                return cand if _is_plausible_date(cand) else None
             if len(parts[2]) == 4:          # MM/DD/YYYY
-                return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
+                cand = f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
+                return cand if _is_plausible_date(cand) else None
         except ValueError:
             pass
-    return s
+    return None
+
+
+def _is_plausible_date(ymd: str) -> bool:
+    """合理性校验：年份必须在 [当前年-1, 当前年+10]，月 1-12，日 1-31。
+
+    2026-12-16 实测事故：页面 HTML 里某个非日期数字串（如 data-v-3925/10/26、
+    SVG 坐标等）被 DATE_RE 匹配成 3925/10/26 并上报为到期日，误导判断。
+    没有合理性校验时，正则匹配到的任何 `四位/两位/两位` 数字都会被当日期。
+    """
+    try:
+        y, m, d = (int(x) for x in ymd.split("/"))
+    except Exception:
+        return False
+    cur = datetime.now().year
+    return (cur - 1 <= y <= cur + 10) and 1 <= m <= 12 and 1 <= d <= 31
 
 
 # 注意：上游 2026-11-12 那版正则只写了 \d{4}-\d{2}-\d{2}（ISO 横线版），
@@ -185,10 +205,12 @@ CD_RE = r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})"
 
 
 def extract_expiry_date(page_source: str) -> str:
+    """全文找到期日。命中非法值（如 3925/10/26）时继续找下一个，不返回垃圾。"""
     for pattern in (r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE, DATE_RE):
-        match = re.search(pattern, page_source)
-        if match:
-            return normalize_date(match.group(1))
+        for match in re.finditer(pattern, page_source):
+            d = normalize_date(match.group(1))
+            if d:
+                return d
     return None
 
 
@@ -197,9 +219,10 @@ def get_expiry_from_dom(sb) -> str:
     for selector in ("span.st-meta", ".st-meta", '[class*="st-meta"]'):
         try:
             if sb.is_element_present(selector):
-                match = re.search(DATE_RE, sb.get_text(selector))
-                if match:
-                    return normalize_date(match.group(1))
+                for match in re.finditer(DATE_RE, sb.get_text(selector)):
+                    d = normalize_date(match.group(1))
+                    if d:
+                        return d
         except Exception:
             pass
     return None
@@ -607,7 +630,22 @@ def main():
                     )
                 )
             else:
-                if new_expiry and new_expiry != current_expiry:
+                # 判成功的两道关：① 日期真的变了 ② 新日期是「今天之后」的合理日期。
+                # 2026-12-16 事故：页面里某个非日期数字串被读成 3925/10/26，
+                # 与当前的 2026/12/15 「不一样」，于是被当成续期成功 —— 其实根本没续。
+                # 加上「新日期必须晚于今天」这道校验，垃圾值再也没法冒充成功。
+                new_is_future = False
+                if new_expiry:
+                    try:
+                        y, mo, dd = (int(x) for x in new_expiry.split("/"))
+                        new_dt = datetime(y, mo, dd).date()
+                        # 同时要求年份合理（防 3925 这类垃圾值），且晚于今天
+                        new_is_future = (_is_plausible_date(new_expiry)
+                                         and new_dt > datetime.now().date())
+                    except Exception:
+                        new_is_future = False
+
+                if new_expiry and current_expiry and new_expiry != current_expiry and new_is_future:
                     print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
                     send_telegram_message(
                         format_notification(
@@ -617,7 +655,7 @@ def main():
                         )
                     )
                 else:
-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
+                    print(f"⚠️ 续期结果未知，到期日期未确认更新（当前={current_expiry}，读到={new_expiry}），请手动检查")
                     send_telegram_message(
                         format_notification(
                             "⚠️ 续期可能未成功",
