@@ -437,29 +437,60 @@ def main():
                 return
 
             # 处理弹窗中的 Turnstile
-            # 判据同样不能过硬：token 读不到 ≠ 验证没通过，登录页已经用事实证伪
-            # （无 token 照样登录成功）。所以这里只做「尽量点通」，绝不 return。
+            # 判据同样不能过硬：token 读不到 ≠ 验证没通过（登录页已经用事实证伪）。
+            # 所以这里做「尽量点通」：持续点验证框，直到弹窗里的续期按钮变成可点。
+            #
+            # 2026-12-16 事故：本地只点 3 轮（约 40 秒）就放弃，而站点验证需要更久。
+            # 上游的做法是 solve_turnstile(timeout=90)，每 10 秒点一次、点满 90 秒。
+            # 本地照此把等待拉到 90 秒，并且改用「主按钮是否可点」作为成功信号 ——
+            # 因为 turnstile_token 在本站点永远是空串，不能拿它当判据。
             print("🔒 检测弹窗中的 Turnstile 验证...")
             turnstile_passed = False
             if wait_turnstile_token(sb, timeout=8):
                 turnstile_passed = True
                 print("✅ 弹窗 Turnstile token 已就绪（无需点击）")
             else:
-                for attempt in range(1, 4):
+                # 先看按钮是不是已经可点（有的会话无感验证已通过）。
+                # 注意：SeleniumBase 的 execute_script 只允许「末尾单个 return」，
+                # 中间位置 return 会报 SyntaxError: Illegal return statement
+                # （2026-11-13 已踩过一次）。所以这里必须写成单出口表达式。
+                JS_BTN_CLICKABLE = (
+                    "const d=document.querySelector('div[role=\"dialog\"],[role=\"dialog\"]');"
+                    "const b=d?d.querySelector('button.btn-primary'):null;"
+                    "const ok=b?!b.disabled:false;"
+                    "const r=b?b.getBoundingClientRect():{width:0,height:0};"
+                    "return ok && r.width>0 && r.height>0;"
+                )
+
+                def _renew_btn_clickable() -> bool:
+                    try:
+                        return bool(sb.execute_script(JS_BTN_CLICKABLE))
+                    except Exception:
+                        return False
+
+                deadline = time.time() + 90
+                attempt = 0
+                while time.time() < deadline:
+                    if _renew_btn_clickable():
+                        turnstile_passed = True
+                        print(f"✅ 续期按钮已可点（第 {attempt} 次点击后），验证通过")
+                        break
+                    attempt += 1
                     try:
                         sb.uc_gui_click_captcha()
-                        time.sleep(10)
                     except Exception as e:
-                        print(f"⚠️ 点击 Turnstile 出错: {e}")
-
-                    if wait_turnstile_token(sb, timeout=10):
-                        turnstile_passed = True
-                        print(f"✅ 第 {attempt} 次点击后 token 就绪")
+                        print(f"⚠️ 第 {attempt} 次点击验证框出错: {e}")
+                    # 点完等 10 秒，再回轮询（对齐上游 10s + 随机抖动）
+                    time.sleep(10)
+                    if time.time() >= deadline:
                         break
-                    print(f"⏳ 第 {attempt} 次点击后仍无 token")
+                    if _renew_btn_clickable():
+                        turnstile_passed = True
+                        print(f"✅ 续期按钮已可点，验证通过（共点 {attempt} 次）")
+                        break
 
                 if not turnstile_passed:
-                    print("⚠️ 弹窗同样读不到 token —— 但登录页证明这不等于失败，继续尝试续期")
+                    print("⚠️ 90 秒内未等到按钮可点 —— 仍继续尝试点击（可能本就不需要验证）")
 
             # ── 点击续期按钮（2026-11-09 改版适配）──
             # 站点在 11-07 → 11-09 之间改版：弹窗改为中文「续期 4 天」，
@@ -529,18 +560,31 @@ def main():
                 print(f"⚠️ 枚举按钮失败: {e}")
 
             modal_button_clicked = False
+            clicked_any = False
             for rnd in range(1, 4):
                 # 主方案：CSS 定位弹窗主按钮，不看文案
                 hit = False
                 for sel in DIALOG_BTN_SELECTORS:
                     try:
                         if sb.is_element_visible(sel):
+                            # 关键：按钮可能还在 disabled（验证未完成时是灰的），
+                            # 直接 click 会「成功返回但什么也不发生」——
+                            # 2026-12-16 事故就是这个：点了没反应，以为发了请求。
+                            # 用 JS 判断 disabled，禁用就跳过，继续等验证。
+                            is_disabled = sb.execute_script(
+                                "const b=document.querySelector(arguments[0]);"
+                                "return !b || b.disabled;", sel)
+                            if is_disabled:
+                                print(f"⚠️ 第 {rnd} 轮 {sel} 仍是 disabled，等待验证完成")
+                                hit = False
+                                continue
                             sb.click(sel, timeout=5)
                             print(f"🖱️ 第 {rnd} 轮点击弹窗主按钮：{sel}")
                             hit = True
+                            clicked_any = True
                             break
                     except Exception as e:
-                        # 常见于按钮仍 disabled（验证未完成时它是灰的），点不动
+                        # 常见于按钮仍 disabled，点不动
                         print(f"⚠️ 第 {rnd} 轮点击 {sel} 失败: {str(e)[:90]}")
                         continue
 
@@ -549,13 +593,14 @@ def main():
                     try:
                         ret = sb.execute_script(JS_CLICK_BY_TEXT)
                         print(f"🖱️ 第 {rnd} 轮改用文案匹配点击 → {ret}")
+                        if isinstance(ret, str) and ret.startswith("CLICKED"):
+                            clicked_any = True
                     except Exception as e:
                         print(f"⚠️ 第 {rnd} 轮文案点击异常: {e}")
 
                 time.sleep(6)
 
                 # 先看到期日变没变：变了就是真成功，不必纠结弹窗关没关。
-                # （2026-11-09 实测：点击其实已生效，但弹窗关闭有延迟，只看弹窗会误判。）
                 try:
                     now_expiry = get_expiry_from_dom(sb) or extract_expiry_date(sb.get_page_source())
                     if now_expiry and current_expiry and now_expiry != current_expiry:
@@ -577,7 +622,10 @@ def main():
                 print(f"⚠️ 第 {rnd} 轮点击后弹窗仍在，判定未生效，重试")
 
             if not modal_button_clicked:
-                print("❌ 三轮点击后续期按钮仍在，判定点击未生效")
+                if not clicked_any:
+                    print("❌ 三轮都没点成（按钮始终被禁用），判定点击未生效")
+                else:
+                    print("❌ 三轮点击后续期按钮仍在，判定点击未生效")
                 try:
                     sb.save_screenshot("renew_click_failed.png")
                     print("📸 已保存现场截图: renew_click_failed.png")
