@@ -145,17 +145,51 @@ function boxFromTokenInput() {
     }
     return null;
 }
+// 在容器内部找真正可点的东西：iframe（哪怕 src 不匹配）、button、[role=checkbox] 等
+function findClickableInside(box) {
+    var sel = 'iframe, button, [role="checkbox"], input[type="checkbox"], a[href]';
+    var els = box.querySelectorAll(sel);
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 10 && r.height > 10) return els[i];
+    }
+    return null;
+}
 var hit = findWidget(document) || boxFromTokenInput();
 var out = null;
 if (hit) {
-    var hr = hit.getBoundingClientRect();
+    // 若 hit 只是个大容器（div），看看里面有没有更精确的可点元素
+    var tag = hit.tagName ? hit.tagName.toLowerCase() : '?';
+    var sub = null;
+    if (tag !== 'iframe') {
+        try { sub = findClickableInside(hit); } catch (e) {}
+    }
+    var target = sub || hit;
+    var hr = target.getBoundingClientRect();
     out = {
         cx: Math.round(hr.x + 30),
         cy: Math.round(hr.y + hr.height / 2),
-        // 诊断信息：点的到底是什么（tag 简写 + 尺寸），坐标不对劲时用得上
-        tag: hit.tagName ? hit.tagName.toLowerCase() : '?',
+        tag: target.tagName ? target.tagName.toLowerCase() : '?',
         w: Math.round(hr.width),
         h: Math.round(hr.height),
+        // 诊断：命中链 —— 先找到什么、再缩到哪个子元素
+        hitTag: tag,
+        hitW: Math.round(hit.getBoundingClientRect().width),
+        hitH: Math.round(hit.getBoundingClientRect().height),
+        foundSub: !!sub,
+        // 该容器内所有可见子元素的简明清单（帮忙判断里面有什么）
+        kids: (function() {
+            var a = [];
+            var els = hit.querySelectorAll('*');
+            for (var i = 0; i < els.length && i < 8; i++) {
+                var e = els[i];
+                var rr = e.getBoundingClientRect();
+                if (rr.width > 5 && rr.height > 5) {
+                    a.push(e.tagName.toLowerCase() + ':' + Math.round(rr.width) + 'x' + Math.round(rr.height));
+                }
+            }
+            return a;
+        })(),
         vw: window.innerWidth,
         vh: window.innerHeight,
         sy: window.scrollY || 0
@@ -202,9 +236,15 @@ def click_turnstile_by_xdotool(sb) -> bool:
         print(f"🖱️ 用 xdotool 点击 Turnstile ({ax}, {ay}) "
               f"[目标 <{c.get('tag','?')}> {c.get('w','?')}x{c.get('h','?')} "
               f"viewport {c.get('vw','?')}x{c.get('vh','?')} scrollY={c.get('sy',0)}]")
+        # 诊断：命中链（外层容器是什么、内部子元素清单）
+        if c.get('hitTag'):
+            print(f"   ↳ 容器 <{c['hitTag']}> {c.get('hitW','?')}x{c.get('hitH','?')} "
+                  f"内部缩到 <{c.get('tag')}>? foundSub={c.get('foundSub')} "
+                  f"子元素: {c.get('kids')}")
         # 先激活 Chrome 窗口：不激活的话，鼠标事件可能落到别的窗口上
         # （xvfb 里通常只有一个窗口，但保险起见照上游做法执行）
-        for cls in ("chrome", "chromium", "Chromium", "google-chrome"):
+        activated = False
+        for cls in ("chrome", "chromium", "Chromium", "google-chrome", "Google-chrome"):
             try:
                 r = subprocess.run(
                     ["xdotool", "search", "--onlyvisible", "--class", cls],
@@ -213,8 +253,18 @@ def click_turnstile_by_xdotool(sb) -> bool:
                 if wids:
                     subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
                                    timeout=3, stderr=subprocess.DEVNULL)
+                    print(f"🪟 已激活窗口 class={cls} wid={wids[0]}")
                     time.sleep(0.2)
+                    activated = True
                     break
+            except Exception:
+                pass
+        if not activated:
+            # 后备：激活当前活动窗口（xvfb 下 Chrome 通常已是唯一窗口）
+            try:
+                subprocess.run(["xdotool", "getactivewindow", "windowactivate"],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                print("🪟 未按 class 找到窗口，退回 getactivewindow 激活")
             except Exception:
                 pass
         for cmd in (
