@@ -111,6 +111,37 @@ def wait_turnstile_token(sb, timeout=10) -> str:
     return ""
 
 
+def sync_turnstile_token_to_page(sb, tok: str) -> bool:
+    """把拿到的 Turnstile token 回填进页面表单的 cf-turnstile-response input。
+
+    2026-12-23：若用的是「新容器 render」拿到的 token，它写在新容器里的 input 上，
+    而站点提交时读的是它自己表单里那个 input（值为空 → 服务端判 token 无效）。
+    这里把 token 抄过去，保证站点能读到。
+    """
+    if not tok:
+        return False
+    try:
+        wrote = sb.execute_script(r"""
+            var el = document.querySelector('input[name="cf-turnstile-response"]');
+            var ok = false;
+            if (el) {
+                el.value = arguments[0];
+                try {
+                    el.dispatchEvent(new Event('input', {bubbles: true}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                } catch (e) {}
+                ok = true;
+            }
+            return ok;
+        """, tok)
+        if wrote:
+            print(f"📋 已把 Turnstile token 回填进页面 input（长度 {len(tok)}）")
+        return bool(wrote)
+    except Exception as e:
+        print(f"⚠️ 回填 token 失败: {e}")
+        return False
+
+
 # ── Turnstile 坐标点击（2026-12-16 借上游方案）──
 # 实测：sb.uc_gui_click_captcha() 在「续期弹窗」里点不中 ——
 #   #109 跑满 90 秒等待，续期按钮始终 disabled，最后失败。
@@ -712,11 +743,59 @@ def main():
                         errs = [l for l in logs if l.get('level') in ('SEVERE', 'WARNING')]
                         print(f"🧪 console 错误 {len(errs)} 条:")
                         for l in errs[:6]:
-                            print(f"   [{l.get('level')}] {l.get('message')[:160]}")
+                            # 之前只截 160 字，最关键的后半截（"origin ... is null"）被切掉了
+                            print(f"   [{l.get('level')}] {l.get('message')[:500]}")
+                            if l.get('source'):
+                                print(f"      来源: {l.get('source')}  行号: {l.get('lineNumber')}")
                     except Exception as e:
                         print(f"⚠️ 抓 console 日志失败: {e}")
 
                 ts_attempts = 0
+                if not tok:
+                    # 尝试「换新容器」重新 render Turnstile。
+                    # 原因：原容器（div 300x72）里的 iframe 已失败/被移掉（console 报
+                    # postMessage origin null）。给它换个干净的新 div 试一次。
+                    # ⚠️ 上一轮（第六轮）在**原容器**上 render 导致后续找不到控件
+                    # （原因：render 改写了原容器的内容）。换**新容器**可避开这问题。
+                    try:
+                        rr = sb.execute_script(r"""
+                            var out = (function() {
+                                if (!window.turnstile || !window.turnstile.render) return 'NO_TS_JS';
+                                var sk = null;
+                                var d = document.querySelector('[data-sitekey]');
+                                if (d) sk = d.getAttribute('data-sitekey');
+                                if (!sk) {
+                                    for (var nm in window) {
+                                        if (nm.indexOf('__sveltekit_') === 0) {
+                                            try {
+                                                var e = window[nm] && window[nm].env;
+                                                if (e && e.PUBLIC_TURNSTILE_SITE_KEY) { sk = e.PUBLIC_TURNSTILE_SITE_KEY; break; }
+                                            } catch (x) {}
+                                        }
+                                    }
+                                }
+                                if (!sk) return 'NO_SITEKEY';
+                                var box = document.createElement('div');
+                                box.id = 'ts-new-box';
+                                box.style.cssText = 'position:fixed;left:10px;top:10px;z-index:99999;width:300px;height:70px;';
+                                document.body.appendChild(box);
+                                try {
+                                    var wid = window.turnstile.render(box, {sitekey: sk});
+                                    return 'RENDER2:' + wid;
+                                } catch (e2) { return 'ERR2:' + e2; }
+                            })();
+                            return out;
+                        """)
+                        print(f"🔧 新容器 render 尝试 → {rr}")
+                        if isinstance(rr, str) and rr.startswith('RENDER2'):
+                            tok = wait_turnstile_token(sb, timeout=8)
+                            if tok:
+                                print(f"✅ 新容器 token 就绪（长度 {len(tok)}）")
+                                # 新容器拿到的 token 得抄进站点表单的 input，否则站点读不到
+                                sync_turnstile_token_to_page(sb, tok)
+                    except Exception as e:
+                        print(f"⚠️ 新容器 render 异常: {e}")
+
                 if not tok:
                     deadline = time.time() + 90
                     while time.time() < deadline:
@@ -735,8 +814,16 @@ def main():
                         print(f"⏳ 第 {ts_attempts} 次点击后仍未读到 token，继续")
                 if tok:
                     print(f"✅ Turnstile token 就绪（{tok[:10]}… 长度 {len(tok)}）")
+                    # 统一回填：无论 token 来自新容器还是别的来源，都抄进站点表单的 input
+                    sync_turnstile_token_to_page(sb, tok)
                 else:
                     print("ℹ️ 90 秒内仍未读到 token —— 仍继续提交（尽力而为，不 hard gate）")
+
+                # 移除之前为「新容器 render」插入的临时 div，避免挡住 submit 按钮
+                try:
+                    sb.execute_script("var e=document.getElementById('ts-new-box'); if(e) e.remove();")
+                except Exception:
+                    pass
 
                 sb.sleep(1)
                 sb.click('button[type="submit"]')
