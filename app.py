@@ -401,8 +401,16 @@ def main():
 
         # ── 账号密码登录（唯一方式）──
         # bot-hosting 已废弃 SESSION_TOKEN / Discord OAuth 两种入口，密码是唯一稳定路径。
-        # 流程与上游 eooce 2026-10-21 的实装一致：
-        #   /login → 点「Continue with email」→ 填邮箱密码 → 过 Turnstile → 提交 → 验证 /a/billings
+        #
+        # 2026-12-23 站点改版，登录页变成「两步」：
+        #   首屏只有 <input id=email> + <button type=submit>Continue with email</button>，
+        #   **没有 password 字段**（HTML 里 password 出现 0 次）。
+        #   必须「先填邮箱 → 点 Continue → 页面才渲染密码框 → 填密码 → 再提交」。
+        # 而旧流程是「先点 Continue 展开表单 → 再填邮箱密码」，顺序正好相反 ——
+        #   没填邮箱就点 Continue，页面不会进入下一步，后续 input 报错 → 登录失败（#113）。
+        #
+        # 现改为自适应：页面上有密码框就直接填（兼容旧版）；
+        #   没有就先填邮箱 + 点 Continue，轮询等密码框出现再填。
         if EMAIL and PASSWORD:
             print("🚀 启动浏览器...")
             try:
@@ -411,18 +419,46 @@ def main():
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
 
-                # 首屏是登录方式选择页，先点「Continue with email」展开表单。
-                # 注意：这里是盲点第一个 type=submit，若页面上「Continue with Discord」
-                # 排在前面就会被点错，走进 OAuth 后以 error=disconnect 弹回登录页。
-                # 故先打印按钮清单，出问题时一眼能看出点的是哪个。
                 print(f"🔎 登录页按钮: {list_clickable(sb)}")
-                sb.click('button[type="submit"]')
-                sb.sleep(12)
 
-                print(f"🔎 展开后表单页按钮: {list_clickable(sb)}")
+                # 首屏若连邮箱框都没有，说明又改版了 —— 先点可能存在的「登录」入口
+                if not sb.is_element_present('input[type="email"]'):
+                    print("ℹ️ 首屏未见邮箱框，尝试找登录入口...")
+                    for entry in ('a:contains("Log in")', 'a:contains("Sign in")',
+                                  'button:contains("Log in")', 'button:contains("Sign in")'):
+                        try:
+                            if sb.is_element_present(entry):
+                                sb.click(entry)
+                                sb.sleep(3)
+                                print(f"↪️ 点了入口: {entry}")
+                                break
+                        except Exception:
+                            continue
+
+                # step 1：填邮箱
                 print("📧 填写邮箱...")
                 sb.input('input[type="email"]', EMAIL)
                 sb.sleep(1)
+
+                # 若页面上还看不到密码框 → 说明是「两步式」，先点 Continue with email
+                if not sb.is_element_present('input[type="password"]'):
+                    print("↪️ 两步式登录：先点 Continue with email，再等密码框")
+                    try:
+                        # 优先按文案点，避免点到别的 submit（Discord/GitHub 入口是 <a>）
+                        if sb.is_element_present('button:contains("Continue with email")'):
+                            sb.click('button:contains("Continue with email")')
+                        else:
+                            sb.click('button[type="submit"]')
+                    except Exception as e:
+                        print(f"⚠️ 点 Continue with email 失败: {e}")
+                    # 轮询等密码框出现（最多 15 秒）
+                    waited = 0
+                    while waited < 15 and not sb.is_element_present('input[type="password"]'):
+                        sb.sleep(1)
+                        waited += 1
+                    print(f"⏳ 等待密码框 {waited} 秒，当前{'已出现' if sb.is_element_present('input[type=\"password\"]') else '仍未出现'}")
+
+                print(f"🔎 展开后表单页按钮: {list_clickable(sb)}")
                 print("🔑 填写密码...")
                 sb.input('input[type="password"]', PASSWORD)
                 sb.sleep(3)
