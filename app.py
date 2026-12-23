@@ -149,7 +149,17 @@ var hit = findWidget(document) || boxFromTokenInput();
 var out = null;
 if (hit) {
     var hr = hit.getBoundingClientRect();
-    out = {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+    out = {
+        cx: Math.round(hr.x + 30),
+        cy: Math.round(hr.y + hr.height / 2),
+        // 诊断信息：点的到底是什么（tag 简写 + 尺寸），坐标不对劲时用得上
+        tag: hit.tagName ? hit.tagName.toLowerCase() : '?',
+        w: Math.round(hr.width),
+        h: Math.round(hr.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        sy: window.scrollY || 0
+    };
 }
 return out;
 """
@@ -189,7 +199,9 @@ def click_turnstile_by_xdotool(sb) -> bool:
         ax = int(c["cx"]) + sx
         ay = int(c["cy"]) + sy + bar
 
-        print(f"🖱️ 用 xdotool 点击 Turnstile ({ax}, {ay})")
+        print(f"🖱️ 用 xdotool 点击 Turnstile ({ax}, {ay}) "
+              f"[目标 <{c.get('tag','?')}> {c.get('w','?')}x{c.get('h','?')} "
+              f"viewport {c.get('vw','?')}x{c.get('vh','?')} scrollY={c.get('sy',0)}]")
         # 先激活 Chrome 窗口：不激活的话，鼠标事件可能落到别的窗口上
         # （xvfb 里通常只有一个窗口，但保险起见照上游做法执行）
         for cls in ("chrome", "chromium", "Chromium", "google-chrome"):
@@ -451,35 +463,63 @@ def main():
                             sb.click('button[type="submit"]')
                     except Exception as e:
                         print(f"⚠️ 点 Continue with email 失败: {e}")
-                    # 轮询等密码框出现（最多 15 秒）
+
+                    # 等密码框出现。密码框可能被 Turnstile 挡住 —— 点了 Continue 后
+                    # 页面先弹验证，过了才渲染密码框（2026-12-23 #114 的失败点）。
+                    # 故等待期间：若发现 Turnstile iframe 且还没过，就点一下它，再继续等。
                     waited = 0
-                    while waited < 15 and not sb.is_element_present('input[type="password"]'):
+                    ts_clicks = 0
+                    while waited < 25 and not sb.is_element_present('input[type="password"]'):
+                        # 顺手处理验证码（点完再等 10 秒）
+                        if ts_clicks < 3 and sb.execute_script(
+                                "return !!document.querySelector("
+                                "'iframe[src*=\"challenges.cloudflare.com\"], .cf-turnstile, "
+                                "[id*=\"cf-chl\"]');"):
+                            ts_clicks += 1
+                            if click_turnstile_by_xdotool(sb):
+                                print(f"🖱️ 等待密码框期间点了第 {ts_clicks} 次 Turnstile")
+                            time.sleep(2)
                         sb.sleep(1)
                         waited += 1
-                    print(f"⏳ 等待密码框 {waited} 秒，当前{'已出现' if sb.is_element_present('input[type=\"password\"]') else '仍未出现'}")
+                    print(f"⏳ 等待密码框 {waited} 秒（点了 {ts_clicks} 次验证），"
+                          f"当前{'已出现' if sb.is_element_present('input[type=\"password\"]') else '仍未出现'}")
 
                 print(f"🔎 展开后表单页按钮: {list_clickable(sb)}")
                 print("🔑 填写密码...")
                 sb.input('input[type="password"]', PASSWORD)
                 sb.sleep(3)
 
-                # 登录页的 Turnstile：先等 8 秒，没有就点一次再等 10 秒，然后直接提交。
-                # 实测 2026-11-13 16:52：即使一句 token 都读不到，登录依然成功到达账单页。
-                # 说明本站 Turnstile 并不依赖 cf-turnstile-response 这个字段 ——
-                # token 只能当参考信号，绝不能当提交前的硬门槛，否则自己把自己卡死。
-                # 点击方法统一改用 xdotool 坐标点击（主力）+ uc_gui_click_captcha（兜底）。
+                # 登录页的 Turnstile：2026-12-23 实况 ——
+                #   「用 xdotool 点击 (540, 604)」→「未读到 token」→「提交」→ error=disconnect。
+                # 一次点击后只等 10 秒就提交，太急。
+                # 上游的做法是 solve_turnstile(timeout=90)：每 10 秒点一次，**等到 token 有值**
+                # 才继续（最多 6~9 次）。本地改为同样：轮询 token，期间反复点。
+                #
+                # 注意：2026-11-13 当时读到「无 token 也能登录成功」——那是旧站点的行为。
+                # 现在站点越来越严，disconnect 就是 Turnstile 没过。故这次以 token
+                # 为**尽力争取的目标**（有就等、没有也照常提交，不 hard gate）。
                 tok = wait_turnstile_token(sb, timeout=8)
+                ts_attempts = 0
                 if not tok:
-                    if not click_turnstile_by_xdotool(sb):
-                        try:
-                            sb.uc_gui_click_captcha()
-                        except Exception as e:
-                            print(f"⚠️ 点击登录页验证框失败: {e}")
-                    tok = wait_turnstile_token(sb, timeout=10)
+                    deadline = time.time() + 90
+                    while time.time() < deadline:
+                        ts_attempts += 1
+                        clicked = click_turnstile_by_xdotool(sb)
+                        if not clicked:
+                            try:
+                                sb.uc_gui_click_captcha()
+                            except Exception as e:
+                                print(f"⚠️ 第 {ts_attempts} 次 uc_gui_click_captcha 出错: {e}")
+                        # 点完等 10 秒再看 token（对齐上游 10s + 抖动）
+                        tok = wait_turnstile_token(sb, timeout=10)
+                        if tok:
+                            print(f"✅ 第 {ts_attempts} 次点击后 token 就绪（长度 {len(tok)}）")
+                            break
+                        print(f"⏳ 第 {ts_attempts} 次点击后仍未读到 token，继续")
                 if tok:
                     print(f"✅ Turnstile token 就绪（{tok[:10]}… 长度 {len(tok)}）")
                 else:
-                    print("ℹ️ 未读到 token —— 登录页实测不依赖该字段，继续提交")
+                    print("ℹ️ 90 秒内仍未读到 token —— 仍继续提交（尽力而为，不 hard gate）")
 
                 sb.sleep(1)
                 sb.click('button[type="submit"]')
