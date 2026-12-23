@@ -669,50 +669,52 @@ def main():
                 # 为**尽力争取的目标**（有就等、没有也照常提交，不 hard gate）。
                 tok = wait_turnstile_token(sb, timeout=8)
 
-                # 2026-12-23 发现：容器里只有两个同尺寸 div，没 iframe →
-                # Turnstile 的 widget 没渲染出来，点 div 没反应。
-                # 可能 window.turnstile 已加载但 render 没成功（或站点动态 render 失败）。
-                # 这时手动调一次 window.turnstile.render 到容器里，看能否拉起来。
+                # 2026-12-23 实况：window.turnstile 在、script 加载了、input 在，
+                # 但全页 iframe 列表为空 —— widget 没渲染出来。
+                # 上一版在这里加了「手动 turnstile.render」——副作用：
+                #   render 把原容器改了，后面 findWidget 就找不到控件了（日志里
+                #   「⚠️ 未找到 Turnstile 控件」从第 2 次点击开始出现）。
+                # 故这里改为**只读诊断**，不再动手 render：
+                #   - 打印容器 div 的 outerHTML（截断）→ 看清里面到底是什么
+                #   - 打印 window.turnstile 有哪些方法 / 能否拿到已存在的 widgetId
                 if not tok:
                     try:
-                        # 注意：SeleniumBase 的 execute_script 只允许末尾单个 return ——
-                        # 所有分支用 result 变量收口，绝不在中间 return
-                        # （2026-11-13 踩过 Illegal return statement）。
-                        r = sb.execute_script(r"""
-                            var out = (function() {
-                                if (!window.turnstile || !window.turnstile.render) return 'NO_TS_JS';
-                                var el = document.querySelector('input[name="cf-turnstile-response"]');
-                                var box = null, cur = el ? el.parentElement : null;
-                                for (var k = 0; k < 6 && cur; k++) {
-                                    var rr = cur.getBoundingClientRect();
-                                    if (rr.width > 100 && rr.width < 600 && rr.height > 30 && rr.height < 140) { box = cur; break; }
-                                    cur = cur.parentElement;
-                                }
-                                if (!box) return 'NO_BOX';
-                                var sk = null;
-                                var d = document.querySelector('[data-sitekey]');
-                                if (d) sk = d.getAttribute('data-sitekey');
-                                if (!sk) {
-                                    for (var nm in window) {
-                                        if (nm.indexOf('__sveltekit_') === 0) {
-                                            try {
-                                                var e = window[nm] && window[nm].env;
-                                                if (e && e.PUBLIC_TURNSTILE_SITE_KEY) { sk = e.PUBLIC_TURNSTILE_SITE_KEY; break; }
-                                            } catch (x) {}
-                                        }
-                                    }
-                                }
-                                if (!sk) return 'NO_SITEKEY';
-                                try {
-                                    window.turnstile.render(box, {sitekey: sk});
-                                    return 'RENDER_CALLED:' + sk.slice(0, 12);
-                                } catch (e2) { return 'ERR_RENDER:' + e2; }
-                            })();
+                        diag = sb.execute_script(r"""
+                            var out = {};
+                            out.tsApi = Object.keys(window.turnstile || {}).join(',');
+                            var el = document.querySelector('input[name="cf-turnstile-response"]');
+                            out.inputTag = el ? (el.outerHTML || '').slice(0, 120) : null;
+                            var box = null, cur = el ? el.parentElement : null;
+                            for (var k = 0; k < 6 && cur; k++) {
+                                var rr = cur.getBoundingClientRect();
+                                if (rr.width > 100 && rr.width < 600 && rr.height > 30 && rr.height < 140) { box = cur; break; }
+                                cur = cur.parentElement;
+                            }
+                            out.boxTag = box ? box.tagName.toLowerCase() : null;
+                            out.boxHtml = box ? (box.outerHTML || '').replace(/\s+/g, ' ').slice(0, 500) : null;
+                            out.boxKids = box ? box.children.length : -1;
+                            // 看 box 里有没有 .cf-turnstile 或 iframe（含隐藏的）
+                            out.hiddenIframes = box ? box.querySelectorAll('iframe').length : 0;
+                            out.cfWidgets = document.querySelectorAll('.cf-turnstile').length;
                             return out;
                         """)
-                        print(f"🔧 尝试手动 turnstile.render → {r}")
+                        print(f"🧪 诊断: tsApi={diag.get('tsApi')} cfWidgets={diag.get('cfWidgets')}")
+                        print(f"🧪 诊断: input={diag.get('inputTag')}")
+                        print(f"🧪 诊断: box=<{diag.get('boxTag')}> kids={diag.get('boxKids')} "
+                              f"hiddenIframes={diag.get('hiddenIframes')}")
+                        print(f"🧪 诊断: boxHtml={diag.get('boxHtml')}")
                     except Exception as e:
-                        print(f"⚠️ 手动 render 异常: {e}")
+                        print(f"⚠️ 诊断异常: {e}")
+                    # 抓浏览器 console 日志 —— 若 SvelteKit 在 hydration 时报错、
+                    # 或 Turnstile 初始化失败，这里能看到（定位「widget 为何不渲染」）
+                    try:
+                        logs = sb.driver.get_log('browser')
+                        errs = [l for l in logs if l.get('level') in ('SEVERE', 'WARNING')]
+                        print(f"🧪 console 错误 {len(errs)} 条:")
+                        for l in errs[:6]:
+                            print(f"   [{l.get('level')}] {l.get('message')[:160]}")
+                    except Exception as e:
+                        print(f"⚠️ 抓 console 日志失败: {e}")
 
                 ts_attempts = 0
                 if not tok:
