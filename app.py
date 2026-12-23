@@ -120,8 +120,11 @@ def wait_turnstile_token(sb, timeout=10) -> str:
 # 本机 renew.yml 的依赖里已经有 xdotool，直接可用。
 TS_COORDS_JS = """
 function findWidget(root) {
+    // 2026-12-23 放宽匹配：只要 src 含 cloudflare / turnstile / challenge 都算，
+    // 原来只认 challenges.cloudflare.com，新版 iframe 可能换了域名或路径。
     var els = root.querySelectorAll(
-        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+        'iframe[src*="cloudflare"], iframe[src*="turnstile"], iframe[src*="challenge"], '
+        + '.cf-turnstile, [id*="cf-chl"]');
     for (var i = 0; i < els.length; i++) {
         var r = els[i].getBoundingClientRect();
         if (r.width > 50 && r.height > 20) return els[i];
@@ -192,7 +195,27 @@ if (hit) {
         })(),
         vw: window.innerWidth,
         vh: window.innerHeight,
-        sy: window.scrollY || 0
+        sy: window.scrollY || 0,
+        // 全页 iframe 清单（src 前 60 字 + 尺寸）—— 若全是空的说明 Turnstile 没渲染 iframe
+        iframes: (function() {
+            var a = [];
+            var f = document.querySelectorAll('iframe');
+            for (var i = 0; i < f.length && i < 5; i++) {
+                var rr = f[i].getBoundingClientRect();
+                a.push((f[i].src || '(no src)').slice(0, 60) + ' '
+                       + Math.round(rr.width) + 'x' + Math.round(rr.height));
+            }
+            return a;
+        })(),
+        // 页面里有没有 window.turnstile 对象（Turnstile JS 是否加载了）
+        hasTurnstileJs: !!(window.turnstile && window.turnstile.getResponse),
+        // 诊断：页面里有无 turnstile 的 script 标签
+        tsScript: (function() {
+            var s = document.querySelectorAll('script[src*="turnstile"], script[src*="challenges.cloudflare"]');
+            return s.length;
+        })(),
+        // 诊断：cf-turnstile-response input 是否存在
+        hasRespInput: !!document.querySelector('input[name="cf-turnstile-response"]')
     };
 }
 return out;
@@ -241,6 +264,12 @@ def click_turnstile_by_xdotool(sb) -> bool:
             print(f"   ↳ 容器 <{c['hitTag']}> {c.get('hitW','?')}x{c.get('hitH','?')} "
                   f"内部缩到 <{c.get('tag')}>? foundSub={c.get('foundSub')} "
                   f"子元素: {c.get('kids')}")
+        # 全页 iframe 清单 + Turnstile JS 是否加载
+        print(f"   ↳ 全页 iframe: {c.get('iframes')} | window.turnstile 存在: {c.get('hasTurnstileJs')}")
+        # 诊断：页面上有没有 Turnstile 的 script 标签、有没有 response input
+        if c.get('tsScript') or c.get('hasRespInput') is not None:
+            print(f"   ↳ turnstile script: {c.get('tsScript')} | "
+                  f"cf-turnstile-response input 存在: {c.get('hasRespInput')}")
         # 先激活 Chrome 窗口：不激活的话，鼠标事件可能落到别的窗口上
         # （xvfb 里通常只有一个窗口，但保险起见照上游做法执行）
         activated = False
@@ -290,6 +319,23 @@ def get_current_ip(proxy_server: str = "") -> str:
     response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
     response.raise_for_status()
     return response.text.strip()
+
+
+def check_turnstile_reachable(proxy_server: str = "") -> None:
+    """诊断：代理/本机能否访问 Turnstile 的资源（2026-12-23 起疑）。
+
+    Turnstile 的 iframe 来自 challenges.cloudflare.com。
+    若代理线路对这个域名不通，iframe 渲染不出来 → 点了 div 也没反应、
+    token 永远读不到。启动时先探一下，日志里留下证据。
+    """
+    proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
+    for url in ("https://challenges.cloudflare.com/turnstile/v0/api.js",
+                "https://challenges.cloudflare.com/"):
+        try:
+            r = requests.get(url, proxies=proxies, timeout=12)
+            print(f"🌐 可达性探测 {url} → HTTP {r.status_code} ({len(r.content)} 字节)")
+        except Exception as e:
+            print(f"⚠️ 可达性探测 {url} 失败: {type(e).__name__}: {str(e)[:120]}")
 
 # 时间格式化
 def format_countdown(countdown_str: str) -> str:
@@ -431,6 +477,72 @@ def list_clickable(sb, limit: int = 12):
     except Exception:
         return []
 
+# ── 关闭「广告拦截器」提示弹窗 ──
+# 2026-12-23 主公实测：进入 /dash/billings 后站点会弹一个 modal：
+#   「广告让免费套餐保持免费 —— 你的广告拦截器隐藏了它们 ...」
+#   两个按钮：[查看套餐]（蓝色主按钮）和 [继续使用免费套餐]（次要）。
+# 这个 modal 有遮罩，不关掉它，后面的续期按钮 / 倒计时全被挡住。
+# 注意：按钮文案是中文（站点按浏览器语言显示），也可能是英文
+#   "Continue with free plan" / "Continue using the free plan"。
+# 点中「继续使用免费套餐」即可，绝不能点「查看套餐」（会进购买页）。
+def dismiss_adblock_modal(sb) -> bool:
+    dismissed = False
+    for attempt in range(1, 3):
+        try:
+            # 找按钮：先按文案（中英文），都找不到再走结构兜底
+            btn = None
+            for sel in (
+                'button:contains("继续使用免费套餐")',
+                'button:contains("Continue with the free plan")',
+                'button:contains("Continue with free plan")',
+                'button:contains("继续使用")',
+                'button:contains("Keep using the free plan")',
+            ):
+                if sb.is_element_present(sel):
+                    btn = sel
+                    break
+
+            # 结构兜底：弹窗里除「查看套餐 / View plans」之外的那个按钮
+            # （截图里是 [查看套餐] 为主按钮 + [继续使用免费套餐] 为次要按钮）
+            if not btn:
+                try:
+                    pick = sb.execute_script(r"""
+                        var out = '';
+                        var dlg = document.querySelector('[role="dialog"], div.fixed, div.inset-0');
+                        if (dlg) {
+                            var btns = dlg.querySelectorAll('button, a[role="button"], a');
+                            var avoid = /查看套餐|view plans?|upgrade|billing|pricing/i;
+                            for (var i = 0; i < btns.length; i++) {
+                                var t = (btns[i].innerText || '').trim();
+                                var r = btns[i].getBoundingClientRect();
+                                if (r.width > 40 && r.height > 15 && t && !avoid.test(t)) {
+                                    out = t; break;
+                                }
+                            }
+                        }
+                        return out;
+                    """)
+                    if pick:
+                        print(f"🪟 兜底找到弹窗按钮: {pick!r}")
+                        btn = f'button:contains("{pick}")'
+                except Exception:
+                    pass
+
+            if not btn:
+                # 找不到按钮 → 弹窗可能根本不存在（或已关）
+                break
+            sb.click(btn, timeout=5)
+            print(f"🪟 关闭广告拦截提示弹窗：{btn}")
+            sb.sleep(2)
+            dismissed = True
+        except Exception as e:
+            print(f"⚠️ 第 {attempt} 次关弹窗失败: {e}")
+            break
+    if dismissed:
+        sb.sleep(1)
+    return dismissed
+
+
 # 主流程
 def main():
     print("#" * 25)
@@ -458,6 +570,13 @@ def main():
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
+
+        # 诊断：Turnstile 资源（challenges.cloudflare.com）能不能通。
+        # 2026-12-23 起疑：iframe 不渲染 → 点 div 没反应 → token 读不到，可能是线路不通。
+        try:
+            check_turnstile_reachable(PROXY_SERVER if IS_PROXY else "")
+        except Exception as e:
+            print(f"⚠️ 可达性探测异常: {e}")
 
         login_ok = False
 
@@ -549,6 +668,52 @@ def main():
                 # 现在站点越来越严，disconnect 就是 Turnstile 没过。故这次以 token
                 # 为**尽力争取的目标**（有就等、没有也照常提交，不 hard gate）。
                 tok = wait_turnstile_token(sb, timeout=8)
+
+                # 2026-12-23 发现：容器里只有两个同尺寸 div，没 iframe →
+                # Turnstile 的 widget 没渲染出来，点 div 没反应。
+                # 可能 window.turnstile 已加载但 render 没成功（或站点动态 render 失败）。
+                # 这时手动调一次 window.turnstile.render 到容器里，看能否拉起来。
+                if not tok:
+                    try:
+                        # 注意：SeleniumBase 的 execute_script 只允许末尾单个 return ——
+                        # 所有分支用 result 变量收口，绝不在中间 return
+                        # （2026-11-13 踩过 Illegal return statement）。
+                        r = sb.execute_script(r"""
+                            var out = (function() {
+                                if (!window.turnstile || !window.turnstile.render) return 'NO_TS_JS';
+                                var el = document.querySelector('input[name="cf-turnstile-response"]');
+                                var box = null, cur = el ? el.parentElement : null;
+                                for (var k = 0; k < 6 && cur; k++) {
+                                    var rr = cur.getBoundingClientRect();
+                                    if (rr.width > 100 && rr.width < 600 && rr.height > 30 && rr.height < 140) { box = cur; break; }
+                                    cur = cur.parentElement;
+                                }
+                                if (!box) return 'NO_BOX';
+                                var sk = null;
+                                var d = document.querySelector('[data-sitekey]');
+                                if (d) sk = d.getAttribute('data-sitekey');
+                                if (!sk) {
+                                    for (var nm in window) {
+                                        if (nm.indexOf('__sveltekit_') === 0) {
+                                            try {
+                                                var e = window[nm] && window[nm].env;
+                                                if (e && e.PUBLIC_TURNSTILE_SITE_KEY) { sk = e.PUBLIC_TURNSTILE_SITE_KEY; break; }
+                                            } catch (x) {}
+                                        }
+                                    }
+                                }
+                                if (!sk) return 'NO_SITEKEY';
+                                try {
+                                    window.turnstile.render(box, {sitekey: sk});
+                                    return 'RENDER_CALLED:' + sk.slice(0, 12);
+                                } catch (e2) { return 'ERR_RENDER:' + e2; }
+                            })();
+                            return out;
+                        """)
+                        print(f"🔧 尝试手动 turnstile.render → {r}")
+                    except Exception as e:
+                        print(f"⚠️ 手动 render 异常: {e}")
+
                 ts_attempts = 0
                 if not tok:
                     deadline = time.time() + 90
@@ -613,6 +778,14 @@ def main():
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
             return
 
+        sb.sleep(2)
+        try:
+            if dismiss_adblock_modal(sb):
+                # 关完弹窗刷新一下内容
+                sb.sleep(2)
+        except Exception as e:
+            print(f"⚠️ 关闭弹窗流程异常: {e}")
+
         # 提取当前到期日期（优先 DOM 的 st-meta，比全文正则抗改版）
         sb.sleep(2)
         page_source = sb.get_page_source()
@@ -667,6 +840,11 @@ def main():
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
+                # 点续期按钮前再确认一次广告弹窗没有重新冒出来（它会挡住点击）
+                try:
+                    dismiss_adblock_modal(sb)
+                except Exception:
+                    pass
                 sb.click(outer_renew_selector)
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
@@ -913,9 +1091,18 @@ def main():
                     sb.refresh()
                     sb.wait_for_ready_state_complete()
                     sb.sleep(2)
+                    # refresh 后广告拦截弹窗可能又冒出来（挡住页面读取）
+                    try:
+                        dismiss_adblock_modal(sb)
+                    except Exception:
+                        pass
                 except Exception as e:
                     print(f"   ⚠️ 刷新失败，改走直连账单页: {e}")
                     open_billings(sb)
+                    try:
+                        dismiss_adblock_modal(sb)
+                    except Exception:
+                        pass
                 new_page_text = sb.get_page_source()
                 new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
                 new_match = re.search(CD_RE, new_page_text)
