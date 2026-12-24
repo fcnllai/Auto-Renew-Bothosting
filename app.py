@@ -86,8 +86,18 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
 # 注意：token 只能当参考信号，不能当门槛 —— 2026-11-13 16:52 实测，
 # 本站即便一句 token 都读不到，登录照样成功。硬卡 token 反而把流程卡死。
 TURNSTILE_TOKEN_JS = r"""
-try { if (window.turnstile && window.turnstile.getResponse) {
-        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
+try {
+    // 1) 显式 render 出来的 widget（wid 存于 window.__bh_ts_wid）的 token 优先
+    if (window.__bh_ts_token) return window.__bh_ts_token;
+    if (window.turnstile && window.turnstile.getResponse && window.__bh_ts_wid) {
+        var tw = window.turnstile.getResponse(window.__bh_ts_wid);
+        if (tw) return tw;
+    }
+    // 2) 全局默认 widget（无参）
+    if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse(); if (t) return t;
+    }
+} catch (e) {}
 var el = document.querySelector('input[name="cf-turnstile-response"]');
 return el ? (el.value || '') : '';
 """
@@ -159,7 +169,27 @@ def turnstile_page_state(sb) -> dict:
                 frameCount: frames.length,
                 anyFrameCount: document.querySelectorAll('iframe').length,
                 webdriver: navigator.webdriver === true,
-                readyState: document.readyState
+                readyState: document.readyState,
+                // 诊断：所有 iframe 的 src 前 80 字 —— 帮判断 render 出的 widget 到底有没有 iframe
+                allIframes: (function() {
+                    var a = [];
+                    var f = document.querySelectorAll('iframe');
+                    for (var i = 0; i < f.length && i < 16; i++) {
+                        a.push((f[i].src || '(no src)').slice(0, 80));
+                    }
+                    return a;
+                })(),
+                // 诊断：render 出的 widget 容器里有没有 iframe
+                renderedBox: (function() {
+                    var b = document.getElementById('bh-renew-ts-box')
+                        || document.querySelector('[id*="cf-chl"]');
+                    if (!b) return null;
+                    return {
+                        hasIframe: !!b.querySelector('iframe'),
+                        kids: b.children.length,
+                        html: (b.innerHTML || '').slice(0, 200)
+                    };
+                })()
             };
         """)
         return state if isinstance(state, dict) else {}
@@ -288,12 +318,23 @@ if (hit) {
         iframes: (function() {
             var a = [];
             var f = document.querySelectorAll('iframe');
-            for (var i = 0; i < f.length && i < 5; i++) {
+            for (var i = 0; i < f.length && i < 12; i++) {
                 var rr = f[i].getBoundingClientRect();
                 a.push((f[i].src || '(no src)').slice(0, 60) + ' '
                        + Math.round(rr.width) + 'x' + Math.round(rr.height));
             }
             return a;
+        })(),
+        // 诊断：显式 render 出来的容器里有什么（hasIframe / kids / 前 120 字 html）
+        renderedBox: (function() {
+            var b = document.getElementById('bh-renew-ts-box')
+                || document.querySelector('[id*="cf-chl"]');
+            if (!b) return null;
+            return {
+                hasIframe: !!b.querySelector('iframe'),
+                kids: b.children.length,
+                html: (b.innerHTML || '').slice(0, 120)
+            };
         })(),
         // 页面里有没有 window.turnstile 对象（Turnstile JS 是否加载了）
         hasTurnstileJs: !!(window.turnstile && window.turnstile.getResponse),
