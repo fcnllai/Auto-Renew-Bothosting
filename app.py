@@ -708,6 +708,92 @@ def cdp_execute_turnstile(sb) -> str:
         return f"ERR:{e}"
 
 
+def cdp_render_turnstile(sb) -> str:
+    """用站点注入的 sitekey 显式 render 一个真实 Turnstile widget。
+
+    站点是 SvelteKit + JS 显式渲染，DOM 里没有 data-sitekey 属性，
+    但页面 HTML 的 env 里有 PUBLIC_TURNSTILE_SITE_KEY。
+    之前 execute(widgetId) 是对不存在的 widgetId 空转（不报错但不生效），
+    这里改为真正调用 turnstile.render() 把 widget 挂到可见容器上，
+    appearance 强制 always + execution 强制 onrender，逼 Cloudflare 真正签发 token。
+    """
+    try:
+        if not (hasattr(sb, "cdp") and hasattr(sb.cdp, "evaluate")):
+            return "NO_CDP"
+        result = sb.cdp.evaluate(r"""(() => {
+            try {
+                if (!window.turnstile || typeof window.turnstile.render !== 'function') {
+                    return 'NO_RENDER_API';
+                }
+                // 1) 找站点自己的 sitekey：优先全局 env 变量，其次 DOM 属性
+                let sitekey = null;
+                try {
+                    const env = window.__SVELTEKIT__ || window.__sveltekit_env__
+                        || window.PUBLIC_TURNSTILE_SITE_KEY || null;
+                    if (env && env.PUBLIC_TURNSTILE_SITE_KEY) sitekey = env.PUBLIC_TURNSTILE_SITE_KEY;
+                } catch (e0) {}
+                if (!sitekey) {
+                    const el = document.querySelector('[data-sitekey]');
+                    if (el) sitekey = el.getAttribute('data-sitekey');
+                }
+                if (!sitekey) {
+                    // 从脚本/HTML 文本里抓 0x4AAAAAA... 形式的 sitekey
+                    const m = String(document.documentElement.outerHTML).match(/0x4AAAAAAA[0-9A-Za-z_-]+/);
+                    if (m) sitekey = m[0];
+                }
+                if (!sitekey) return 'NO_SITEKEY';
+
+                // 2) 如果已有 render 出来的隐藏 token 字段，把它挂到可见容器
+                const old = document.querySelector('.cf-turnstile, [data-sitekey]');
+                if (old) {
+                    const f = old.querySelector('iframe');
+                    const i = old.querySelector('input[name="cf-turnstile-response"]');
+                    if (f || (i && i.value)) return 'ALREADY_RENDERED';
+                }
+
+                // 3) 建一个真实可见容器（放在 body 或 form 附近）
+                let box = document.getElementById('bh-ts-box');
+                if (!box) {
+                    box = document.createElement('div');
+                    box.id = 'bh-ts-box';
+                    box.className = 'cf-turnstile';
+                    box.style.cssText = 'position:fixed;left:20px;bottom:20px;z-index:2147483000;';
+                    (document.body || document.documentElement).appendChild(box);
+                }
+                // 清掉上次 render 的残留
+                box.innerHTML = '';
+
+                let wid = null;
+                try {
+                    wid = window.turnstile.render(box, {
+                        sitekey: sitekey,
+                        appearance: 'always',
+                        execution: 'render',
+                        callback: function(tok) {
+                            try {
+                                window.__bh_ts_token = tok;
+                                const inp = document.querySelector('input[name="cf-turnstile-response"]');
+                                if (inp) { inp.value = tok; inp.dispatchEvent(new Event('input', {bubbles:true})); }
+                            } catch (ee) {}
+                        },
+                        'error-callback': function(err) {
+                            window.__bh_ts_err = String(err);
+                        }
+                    });
+                } catch (er) {
+                    return 'RENDER_THROW:' + String((er && er.message) || er).slice(0, 120);
+                }
+                window.__bh_ts_wid = wid;
+                return 'RENDERED:' + wid + ' sitekey=' + sitekey;
+            } catch (e) {
+                return 'ERR:' + String((e && e.message) || e).slice(0, 120);
+            }
+        })()""")
+        return str(result)
+    except Exception as e:
+        return f"ERR:{e}"
+
+
 def login_via_cdp(sb) -> tuple[bool, str, str, str]:
     """用 CDP 完成密码登录；确认到账单页后恢复 WebDriver 给续期流程使用。
 
@@ -777,25 +863,39 @@ def login_via_cdp(sb) -> tuple[bool, str, str, str]:
         sb.type('input[type="password"]', PASSWORD)
         sb.sleep(2)
 
-        # 站点可能把 Turnstile 配置为 execute / interaction-only：
-        # 提交前没有 iframe 不代表失败，可能只是尚未 execute。先调用站点已有
-        # widget 的 turnstile.execute()；若没有 execute 模式，再用一次真实提交触发。
+        # 站点是 SvelteKit + JS 显式渲染：DOM 里没有 .cf-turnstile/[data-sitekey]，
+        # hidden input 的 id（cf-chl-widget-xxxx_response）是从 input id 倒推的假 widgetId，
+        # 之前 execute(widgetId) 不报错但对不存在的 widget 空转，没任何效果。
+        # 因此这里改为：先用站点 env 里的 sitekey 真正 turnstile.render() 一个可见 widget，
+        # 让 Cloudflare 实际签发 token；只有 render 不可用时才退回 execute()。
         state = cdp_turnstile_state(sb)
-        exec_result = "NOT_NEEDED"
-        if not state.get("tokenLen") and not state.get("frameCount"):
-            exec_result = cdp_execute_turnstile(sb)
-            print(f"🔧 触发站点 Turnstile execute → {exec_result}")
+        render_result = "NOT_NEEDED"
+        if not state.get("tokenLen"):
+            render_result = cdp_render_turnstile(sb)
+            print(f"🔧 显式 render Turnstile → {render_result}")
             sb.sleep(8)
 
-        for attempt in range(1, 5):
+        if not state.get("tokenLen") and not state.get("frameCount") \
+                and not render_result.startswith("RENDERED"):
+            # render 不可用（或已渲染但无 token）时的兜底：尝试 execute 站点已有 widget
+            exec_result = cdp_execute_turnstile(sb)
+            print(f"🔧 触发站点 Turnstile execute → {exec_result}")
+            sb.sleep(6)
+        else:
+            exec_result = "SKIPPED_BY_RENDER"
+
+        for attempt in range(1, 6):
             state = cdp_turnstile_state(sb)
             print(f"🧪 提交前 CDP 验证状态 {attempt}: {state}")
             if state.get("tokenLen"):
                 break
             if state.get("frameCount"):
+                # 真实 iframe 已出现：让 Cloudflare 客户端跑完挑战
                 sb.solve_captcha()
                 sb.sleep(5)
-            elif attempt == 1 and exec_result.startswith('EXECUTED'):
+            elif attempt == 1 and render_result.startswith("RENDERED"):
+                sb.sleep(6)
+            elif attempt == 1 and exec_result.startswith("EXECUTED"):
                 sb.sleep(5)
             else:
                 sb.sleep(3)
