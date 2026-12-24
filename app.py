@@ -153,6 +153,40 @@ def sync_turnstile_token_to_page(sb, tok: str) -> bool:
         return False
 
 
+def collect_fingerprint(sb) -> dict:
+    """2026-12-24 B 方向：采集浏览器指纹诊断，确认伪装是否生效。"""
+    try:
+        return sb.execute_script(r"""
+            var out = {};
+            try { out.ua = navigator.userAgent; } catch (e) {}
+            try { out.platform = navigator.platform; } catch (e) {}
+            try { out.languages = (navigator.languages || []).join(','); } catch (e) {}
+            try { out.language = navigator.language; } catch (e) {}
+            try { out.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) {}
+            try { out.hardwareConcurrency = navigator.hardwareConcurrency; } catch (e) {}
+            try { out.deviceMemory = navigator.deviceMemory; } catch (e) {}
+            try { out.webdriver = navigator.webdriver === true; } catch (e) {}
+            try { out.screen = screen.width + 'x' + screen.height; } catch (e) {}
+            try { out.viewport = innerWidth + 'x' + innerHeight; } catch (e) {}
+            try { out.plugins = navigator.plugins ? navigator.plugins.length : -1; } catch (e) {}
+            try { out.touch = (navigator.maxTouchPoints || 0); } catch (e) {}
+            try {
+                var c = document.createElement('canvas');
+                var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+                if (gl) {
+                    var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                    if (dbg) {
+                        out.webglVendor = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL);
+                        out.webglRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+                    }
+                }
+            } catch (e) {}
+            return out;
+        """) or {}
+    except Exception:
+        return {}
+
+
 def turnstile_page_state(sb) -> dict:
     """区分「页面有验证容器」与「Cloudflare iframe 真的已创建」。"""
     try:
@@ -1184,7 +1218,24 @@ def main():
     # locale_code 固定 en-US：脚本所有选择器（Renew free plan / Renew in）都是英文文案，
     # 站点会按浏览器语言切换界面（弹窗中文版出现过「续期 4 天」）。
     # 不锁语言，等于把成败押在 runner 的默认 locale 上 —— 上游同样锁了 en-US。
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    #
+    # 2026-12-24 B 方向「换指纹」：
+    # 1) 固定真实的 UA + window_size，避免 UA 与视口/平台不一致（CI 默认视口小、
+    #    UA 可能带 Headless/无头痕迹）。选最常见的 Windows+Chrome 组合。
+    # 2) 时区固定 Asia/Shanghai（与出口 IP 在中国方向更一致）；语言 en-US。
+    # 3) 视口 1920x1080（比默认 1280x753 更接近真人桌面）。
+    sb_kwargs = {
+        "uc": True,
+        "headless": HEADLESS,
+        "locale_code": "en-US",
+        # SeleniumBase 的 User-Agent 参数名是 agent（不是 user_agent）
+        "agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "window_size": "1920,1080",
+    }
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
@@ -1198,6 +1249,33 @@ def main():
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
+
+        # 2026-12-24 B 方向「换指纹」：时区伪装。
+        # ⚠️ 2026-12-24 实测：设成 Asia/Shanghai 会让站点把界面切成中文
+        # （Title 变「账单 | Bot-Hosting」）→ 英文选择器（Renew free plan）全匹配不到，
+        # 37 秒就「未找到续期按钮」退出。
+        # 时区必须配英语区：用 America/New_York（UTC-5），与 UA 的 Windows+en-US 一致。
+        try:
+            sb.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"})
+            print("🌏 时区已伪装: America/New_York（英语区，避免站点切中文）")
+        except Exception as e:
+            print(f"⚠️ 时区伪装失败（不影响主流程）: {e}")
+
+        # 语言也用它强制锁定（站点按 Accept-Language 切界面，locale_code 已设 en-US，
+        # 但 CDP 层面再压一次更保险）
+        try:
+            sb.execute_cdp_cmd("Network.setExtraHTTPHeaders", {
+                "headers": {"Accept-Language": "en-US,en;q=0.9"}
+            })
+            print("🌐 Accept-Language 已锁定: en-US,en;q=0.9")
+        except Exception as e:
+            print(f"⚠️ Accept-Language 锁定失败（不影响主流程）: {e}")
+
+        # 2026-12-24 B 方向「换指纹」：打印当前浏览器指纹，确认伪装是否生效
+        try:
+            print(f"🧬 浏览器指纹: {collect_fingerprint(sb)}")
+        except Exception as e:
+            print(f"⚠️ 指纹诊断失败: {e}")
 
         # 诊断：Turnstile 资源（challenges.cloudflare.com）能不能通。
         # 2026-12-23 起疑：iframe 不渲染 → 点 div 没反应 → token 读不到，可能是线路不通。
@@ -1446,6 +1524,10 @@ def main():
             'type:button("Renew free plan")',
             'button:contains("Renew")',
             'a:contains("Renew")',
+            # 2026-12-24 兜底：站点时区被设成中国区时界面会切中文（Title 变「账单」），
+            # 英文选择器全匹配不到 → 37 秒提前退出。加中文兜底。
+            'button:contains("续期")',
+            'a:contains("续期")',
         ]
 
         # 已从页面文本里读到倒计时，就不再找按钮，直接走「未到时间」分支
@@ -1490,6 +1572,11 @@ def main():
             # 本地照此把等待拉到 90 秒，并且改用「主按钮是否可点」作为成功信号 ——
             # 因为 turnstile_token 在本站点永远是空串，不能拿它当判据。
             print("🔒 检测弹窗中的 Turnstile 验证...")
+            # 2026-12-24 B 方向：弹窗阶段的指纹诊断（确认时区/UA/WebGL 等是否保持一致）
+            try:
+                print(f"🧬 弹窗阶段指纹: {collect_fingerprint(sb)}")
+            except Exception:
+                pass
 
             # 2026-12-24：弹窗里的 Turnstile 容器是 356x71 的空 div，里面没有 iframe
             # （全页 iframe 只有广告 / about:blank）。和登录页同一类问题：widget 没渲染。
@@ -1832,6 +1919,18 @@ def main():
                     )
             else:
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+                # 诊断：把当前页面标题与可见按钮打出来 —— 若是「账单 | Bot-Hosting」
+                # 中文界面，说明站点被切了中文（2026-12-24 时区设成 Asia/Shanghai 时发生）。
+                try:
+                    print(f"🔎 诊断: Title={sb.get_page_title()} | 当前URL={sb.get_current_url()}")
+                    btns = sb.execute_script(
+                        "return [...document.querySelectorAll('button')]"
+                        ".filter(b => b.offsetParent !== null || b.getBoundingClientRect().width > 0)"
+                        ".map(b => (b.textContent || '').trim()).filter(t => t).slice(0, 20);"
+                    )
+                    print(f"🔎 诊断: 可见按钮={btns}")
+                except Exception as e:
+                    print(f"⚠️ 诊断失败: {e}")
                 send_telegram_message(
                     format_notification(
                         "ℹ️ 无需续期",
