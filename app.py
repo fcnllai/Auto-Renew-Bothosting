@@ -283,7 +283,12 @@ def click_turnstile_by_xdotool(sb) -> bool:
         )
         parts = str(wi).split("|")
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
-        bar = int(parts[2] or 800) - int(parts[3] or 768)
+        # 修复潜在坑：window.outerHeight 为 0 时，字符串 "0" 是「真值」，
+        # `parts[2] or 800` 拿不到默认值 → bar 可能变成 -753（坐标全废）。
+        # 这里先判 0 再兜底。
+        oh = int(parts[2]) if parts[2].strip().lstrip("-").isdigit() else 0
+        ih = int(parts[3]) if parts[3].strip().lstrip("-").isdigit() else 768
+        bar = (oh - ih) if oh > 0 else 0
         ax = int(c["cx"]) + sx
         ay = int(c["cy"]) + sy + bar
 
@@ -727,6 +732,18 @@ def main():
                             // 看 box 里有没有 .cf-turnstile 或 iframe（含隐藏的）
                             out.hiddenIframes = box ? box.querySelectorAll('iframe').length : 0;
                             out.cfWidgets = document.querySelectorAll('.cf-turnstile').length;
+                            // 2026-12-24 诊断：性能条目里有没有 challenges.cloudflare 的请求
+                            // （iframe 加载失败时这里能看到：有没有请求、耗时、是否完成）
+                            try {
+                                var es = performance.getEntriesByType('resource') || [];
+                                var cf = [];
+                                for (var i = 0; i < es.length; i++) {
+                                    if ((es[i].name || '').indexOf('challenges.cloudflare') >= 0) {
+                                        cf.push(es[i].name.slice(0, 80) + ' ' + Math.round(es[i].duration) + 'ms');
+                                    }
+                                }
+                                out.cfResources = cf.slice(0, 6);
+                            } catch (e3) { out.cfResources = ['ERR:' + e3]; }
                             return out;
                         """)
                         print(f"🧪 诊断: tsApi={diag.get('tsApi')} cfWidgets={diag.get('cfWidgets')}")
@@ -734,6 +751,7 @@ def main():
                         print(f"🧪 诊断: box=<{diag.get('boxTag')}> kids={diag.get('boxKids')} "
                               f"hiddenIframes={diag.get('hiddenIframes')}")
                         print(f"🧪 诊断: boxHtml={diag.get('boxHtml')}")
+                        print(f"🧪 诊断: challenges.cloudflare 资源: {diag.get('cfResources')}")
                     except Exception as e:
                         print(f"⚠️ 诊断异常: {e}")
                     # 抓浏览器 console 日志 —— 若 SvelteKit 在 hydration 时报错、
@@ -749,6 +767,30 @@ def main():
                                 print(f"      来源: {l.get('source')}  行号: {l.get('lineNumber')}")
                     except Exception as e:
                         print(f"⚠️ 抓 console 日志失败: {e}")
+
+                    # 用 CDP Page.getFrameTree 查页面里**所有 frame**（含跨域 / 已脱离 DOM 的）
+                    # 比 querySelector('iframe') 更全面 —— 2026-12-24 看到
+                    # console 报 postMessage origin 不匹配（iframe origin 是 bot-hosting.net
+                    # 而不是 challenges.cloudflare.com）→ iframe 可能 while 加载失败时
+                    # 保持 about:blank。frame tree 能直接告诉我们有没有 Cloudflare 的 frame。
+                    try:
+                        ft = sb.driver.execute_cdp_cmd('Page.getFrameTree', {})
+                        urls = []
+                        def _walk(node):
+                            if not node:
+                                return
+                            f = node.get('frame', {})
+                            u = f.get('url', '')
+                            if u:
+                                urls.append(u[:90])
+                            for ch in node.get('childFrames', []):
+                                _walk(ch)
+                        _walk(ft.get('frameTree'))
+                        print(f"🧪 CDP frameTree ({len(urls)}):")
+                        for u in urls[:10]:
+                            print(f"   → {u}")
+                    except Exception as e:
+                        print(f"⚠️ CDP getFrameTree 失败: {e}")
 
                 ts_attempts = 0
                 if not tok:
