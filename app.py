@@ -587,7 +587,8 @@ DATE_RE = (r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}"
            r"|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})")
 
 # 倒计时文案：新版页面可能写成 "Renewal cooldown"，小时也可能只有一位
-CD_RE = r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})"
+# 2026-12-24：站点按 IP 切语言，中文界面倒计时可能是「续期倒计时 HH:MM:SS」/「续期 XXX 后」
+CD_RE = r"(?:(?:Renew in|Renewal cooldown|续期倒计时|续期剩余|续期)\s*(\d{1,2}:\d{2}:\d{2}))"
 
 
 def extract_expiry_date(page_source: str) -> str:
@@ -1519,13 +1520,15 @@ def main():
         # 选择器顺序：精确的排前面。
         # 旧的 [class*="renew"] / button:contains("Renew") 过于宽泛，容易命中非续期元素，
         # 上游 2026-11-12 已把它们删掉，这里同步收紧。
+        # 2026-12-24：站点按 IP 地理位置决定界面语言（新加坡 IP → 中文「续期免费套餐」，
+        # 美国 IP → 英文 Renew free plan），所以选择器与文本判断必须中英双语。
         possible_selectors = [
             'button:contains("Renew free plan")',
             'type:button("Renew free plan")',
             'button:contains("Renew")',
             'a:contains("Renew")',
-            # 2026-12-24 兜底：站点时区被设成中国区时界面会切中文（Title 变「账单」），
-            # 英文选择器全匹配不到 → 37 秒提前退出。加中文兜底。
+            'button:contains("续期免费套餐")',
+            'type:button("续期免费套餐")',
             'button:contains("续期")',
             'a:contains("续期")',
         ]
@@ -1539,7 +1542,13 @@ def main():
                     if m_cd:
                         countdown_text = m_cd.group(1)
                         break
-                    elif "Renew" in button_text and "in" not in button_text.lower():
+                    # 中英双语：「续期 4 天」是可点的；「Renew in … / 续期倒计时…」不可点
+                    _is_renew_btn = (
+                        ("Renew" in button_text and "in" not in button_text.lower())
+                        or ("续期" in button_text and "倒计时" not in button_text
+                            and "后" not in button_text)
+                    )
+                    if _is_renew_btn:
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
