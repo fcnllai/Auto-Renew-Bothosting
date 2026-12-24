@@ -648,19 +648,62 @@ def cdp_turnstile_state(sb) -> dict:
                 'input[name="cf-turnstile-response"], .cf-turnstile, [id*="cf-chl-widget"]'
             );
             const response = document.querySelector('input[name="cf-turnstile-response"]');
+            const widget = document.querySelector('.cf-turnstile, [data-sitekey]');
             return {
                 hasWidget: !!marker,
                 frameCount: frames.length,
                 anyFrameCount: document.querySelectorAll('iframe').length,
                 tokenLen: response ? (response.value || '').length : 0,
                 webdriver: navigator.webdriver === true,
-                readyState: document.readyState
+                readyState: document.readyState,
+                sitekey: widget ? (widget.getAttribute('data-sitekey') || null) : null,
+                appearance: widget ? (widget.getAttribute('data-appearance') || null) : null,
+                execution: widget ? (widget.getAttribute('data-execution') || null) : null,
+                tsApi: window.turnstile ? Object.keys(window.turnstile).join(',') : null
             };
         })()""")
         return state if isinstance(state, dict) else {}
     except Exception as e:
         print(f"⚠️ CDP 验证状态读取失败: {e}")
         return {}
+
+
+def cdp_execute_turnstile(sb) -> str:
+    """触发站点已有 Turnstile widget 的 execute 模式，不新建 widget。"""
+    try:
+        if not (hasattr(sb, "cdp") and hasattr(sb.cdp, "evaluate")):
+            return "NO_CDP"
+        result = sb.cdp.evaluate(r"""(() => {
+            try {
+                if (!window.turnstile || typeof window.turnstile.execute !== 'function') {
+                    return 'NO_EXECUTE';
+                }
+                const input = document.querySelector('input[name="cf-turnstile-response"]');
+                const widgetId = (input && input.id && input.id.endsWith('_response'))
+                    ? input.id.slice(0, -'_response'.length) : null;
+                const container = document.querySelector('.cf-turnstile, [data-sitekey]')
+                    || (input ? input.parentElement : null);
+                if (widgetId) {
+                    try {
+                        window.turnstile.execute(widgetId);
+                        return 'EXECUTED_ID';
+                    } catch (e1) {}
+                }
+                if (container) {
+                    try {
+                        window.turnstile.execute(container);
+                        return 'EXECUTED_CONTAINER';
+                    } catch (e2) {}
+                }
+                window.turnstile.execute();
+                return 'EXECUTED_DEFAULT';
+            } catch (e) {
+                return 'ERR:' + String((e && e.message) || e).slice(0, 120);
+            }
+        })()""")
+        return str(result)
+    except Exception as e:
+        return f"ERR:{e}"
 
 
 def login_via_cdp(sb) -> tuple[bool, str, str, str]:
@@ -713,39 +756,58 @@ def login_via_cdp(sb) -> tuple[bool, str, str, str]:
         sb.type('input[type="password"]', PASSWORD)
         sb.sleep(2)
 
-        # 等待站点自己的 Turnstile 生成 token。CDP 模式下不再手工 render，
-        # 只在真实 iframe 出现时调用 solve_captcha。
-        for attempt in range(1, 4):
+        # 站点可能把 Turnstile 配置为 execute / interaction-only：
+        # 提交前没有 iframe 不代表失败，可能只是尚未 execute。先调用站点已有
+        # widget 的 turnstile.execute()；若没有 execute 模式，再用一次真实提交触发。
+        state = cdp_turnstile_state(sb)
+        exec_result = "NOT_NEEDED"
+        if not state.get("tokenLen") and not state.get("frameCount"):
+            exec_result = cdp_execute_turnstile(sb)
+            print(f"🔧 触发站点 Turnstile execute → {exec_result}")
+            sb.sleep(8)
+
+        for attempt in range(1, 5):
             state = cdp_turnstile_state(sb)
-            print(f"🧪 CDP 验证状态 {attempt}: {state}")
+            print(f"🧪 提交前 CDP 验证状态 {attempt}: {state}")
             if state.get("tokenLen"):
                 break
             if state.get("frameCount"):
                 sb.solve_captcha()
                 sb.sleep(5)
+            elif attempt == 1 and exec_result.startswith('EXECUTED'):
+                sb.sleep(5)
             else:
                 sb.sleep(3)
-        else:
-            state = cdp_turnstile_state(sb)
-            if state.get("hasWidget") and not state.get("frameCount"):
-                try:
-                    sb.save_screenshot("login_cdp_turnstile_failed.png")
-                    print("📸 已保存 CDP 登录验证现场: login_cdp_turnstile_failed.png")
-                except Exception:
-                    pass
-                raise RuntimeError("CDP 模式下 Turnstile iframe 仍未创建")
+
+        state = cdp_turnstile_state(sb)
+        if not state.get("tokenLen") and not state.get("frameCount"):
+            print("⚠️ 提交前仍无 token/iframe，按 execute/interaction-only 流程做一次真实提交")
 
         print("🖱️ 提交登录按钮（CDP）")
         sb.click('button[type="submit"]')
-        sb.sleep(6)
+        sb.sleep(3)
 
-        # 提交后若才弹出 Cloudflare 质询，由 CDP 处理一次。
-        for attempt in range(1, 4):
+        # 提交后才出现 Cloudflare 质询的情况：持续观察 URL、iframe 和 token。
+        previous_url = ""
+        for attempt in range(1, 6):
             current_url = sb.get_current_url()
+            state = cdp_turnstile_state(sb)
+            print(f"🧪 提交后 CDP 状态 {attempt}: url={current_url} state={state}")
             if "billings" in current_url or "error=" in current_url:
                 break
-            sb.solve_captcha()
-            sb.sleep(5)
+            if current_url != previous_url or state.get("frameCount") or state.get("tokenLen"):
+                sb.solve_captcha()
+                sb.sleep(5)
+            else:
+                sb.sleep(3)
+            previous_url = current_url
+
+        if "billings" not in current_url:
+            try:
+                sb.save_screenshot("login_cdp_post_submit.png")
+                print("📸 已保存提交后现场: login_cdp_post_submit.png")
+            except Exception:
+                pass
 
         current_url = sb.get_current_url()
         current_title = sb.get_page_title()
@@ -764,6 +826,12 @@ def login_via_cdp(sb) -> tuple[bool, str, str, str]:
 
         login_ok = ("billings" in current_url and "/login" not in current_url
                     and "error=" not in current_url)
+        if not login_ok:
+            try:
+                sb.save_screenshot("login_cdp_result.png")
+                print("📸 已保存 CDP 登录结果截图: login_cdp_result.png")
+            except Exception:
+                pass
         if login_ok:
             print("✅ CDP Password 登录成功，正在恢复 WebDriver 用于续期流程...")
             sb.connect()
