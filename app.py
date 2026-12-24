@@ -634,6 +634,166 @@ def dismiss_adblock_modal(sb) -> bool:
     return dismissed
 
 
+def cdp_turnstile_state(sb) -> dict:
+    """在 CDP 模式下读取真实 iframe 与隐藏 input 状态。"""
+    try:
+        if not (hasattr(sb, "cdp") and hasattr(sb.cdp, "evaluate")):
+            return {}
+        state = sb.cdp.evaluate(r"""(() => {
+            const frames = document.querySelectorAll(
+                'iframe[src*="challenges.cloudflare.com"], '
+                + 'iframe[title*="Cloudflare"], iframe[src*="turnstile"]'
+            );
+            const marker = document.querySelector(
+                'input[name="cf-turnstile-response"], .cf-turnstile, [id*="cf-chl-widget"]'
+            );
+            const response = document.querySelector('input[name="cf-turnstile-response"]');
+            return {
+                hasWidget: !!marker,
+                frameCount: frames.length,
+                anyFrameCount: document.querySelectorAll('iframe').length,
+                tokenLen: response ? (response.value || '').length : 0,
+                webdriver: navigator.webdriver === true,
+                readyState: document.readyState
+            };
+        })()""")
+        return state if isinstance(state, dict) else {}
+    except Exception as e:
+        print(f"⚠️ CDP 验证状态读取失败: {e}")
+        return {}
+
+
+def login_via_cdp(sb) -> tuple[bool, str, str, str]:
+    """用 CDP 完成密码登录；确认到账单页后恢复 WebDriver 给续期流程使用。
+
+    返回：(login_ok, current_url, current_title, login_error)
+    登录阶段 WebDriver 保持断开，避免 Turnstile 看到持续连接的自动化驱动。
+    """
+    current_url, current_title = "", ""
+    try:
+        print("🐙 登录阶段启用 CDP 隐身模式（WebDriver 断开）")
+        sb.activate_cdp_mode("https://bot-hosting.net/login")
+        sb.sleep(4)
+
+        if not sb.is_element_present('input[type="email"]'):
+            raise RuntimeError("登录页未出现邮箱输入框")
+        print("📧 填写邮箱...")
+        sb.type('input[type="email"]', EMAIL)
+        sb.sleep(1)
+
+        if not sb.is_element_present('input[type="password"]'):
+            print("↪️ 两步式登录：点 Continue with email，等密码框")
+            continue_selector = (
+                'button:contains("Continue with email")'
+                if sb.is_element_present('button:contains("Continue with email")')
+                else 'button[type="submit"]'
+            )
+            sb.click(continue_selector)
+            sb.sleep(5)
+
+            waited = 0
+            ts_clicks = 0
+            while waited < 25 and not sb.is_element_present('input[type="password"]'):
+                state = cdp_turnstile_state(sb)
+                if (state.get("frameCount") and not state.get("tokenLen")
+                        and ts_clicks < 3):
+                    ts_clicks += 1
+                    print(f"🛡️ CDP 处理第 {ts_clicks} 次登录验证")
+                    sb.solve_captcha()
+                    sb.sleep(3)
+                sb.sleep(1)
+                waited += 1
+            print(f"⏳ 等待密码框 {waited} 秒，"
+                  f"当前{'已出现' if sb.is_element_present('input[type=\"password\"]') else '仍未出现'}")
+
+        if not sb.is_element_present('input[type="password"]'):
+            raise RuntimeError("Continue 后未出现密码输入框")
+
+        print("🔑 填写密码...")
+        sb.type('input[type="password"]', PASSWORD)
+        sb.sleep(2)
+
+        # 等待站点自己的 Turnstile 生成 token。CDP 模式下不再手工 render，
+        # 只在真实 iframe 出现时调用 solve_captcha。
+        for attempt in range(1, 4):
+            state = cdp_turnstile_state(sb)
+            print(f"🧪 CDP 验证状态 {attempt}: {state}")
+            if state.get("tokenLen"):
+                break
+            if state.get("frameCount"):
+                sb.solve_captcha()
+                sb.sleep(5)
+            else:
+                sb.sleep(3)
+        else:
+            state = cdp_turnstile_state(sb)
+            if state.get("hasWidget") and not state.get("frameCount"):
+                try:
+                    sb.save_screenshot("login_cdp_turnstile_failed.png")
+                    print("📸 已保存 CDP 登录验证现场: login_cdp_turnstile_failed.png")
+                except Exception:
+                    pass
+                raise RuntimeError("CDP 模式下 Turnstile iframe 仍未创建")
+
+        print("🖱️ 提交登录按钮（CDP）")
+        sb.click('button[type="submit"]')
+        sb.sleep(6)
+
+        # 提交后若才弹出 Cloudflare 质询，由 CDP 处理一次。
+        for attempt in range(1, 4):
+            current_url = sb.get_current_url()
+            if "billings" in current_url or "error=" in current_url:
+                break
+            sb.solve_captcha()
+            sb.sleep(5)
+
+        current_url = sb.get_current_url()
+        current_title = sb.get_page_title()
+        print(f"📝 登录跳转后: {current_url} | {current_title}")
+
+        if not ("billings" in current_url and "/login" not in current_url):
+            for path in BILLINGS_PATHS:
+                print(f"🌐 访问 {BASE_URL}{path} ...")
+                sb.goto(BASE_URL + path)
+                sb.sleep(4)
+                current_url = sb.get_current_url()
+                current_title = sb.get_page_title()
+                print(f"📝 当前URL: {current_url}, Title: {current_title}")
+                if "billings" in current_url and "/login" not in current_url:
+                    break
+
+        login_ok = ("billings" in current_url and "/login" not in current_url
+                    and "error=" not in current_url)
+        if login_ok:
+            print("✅ CDP Password 登录成功，正在恢复 WebDriver 用于续期流程...")
+            sb.connect()
+            print("🔌 WebDriver 已恢复")
+            return True, current_url, current_title, ""
+
+        error = "CDP 登录后仍未到达账单页"
+        m_err = re.search(r"[?&]error=([^&]+)", current_url)
+        if m_err:
+            error = f"CDP 登录后返回 error={m_err.group(1)}"
+        return False, current_url, current_title, error
+    except Exception as e:
+        login_error = f"{type(e).__name__}: {str(e)[:180]}"
+        try:
+            current_url = sb.get_current_url()
+        except Exception:
+            pass
+        try:
+            current_title = sb.get_page_title()
+        except Exception:
+            pass
+        print(f"🧪 CDP 登录异常现场: {cdp_turnstile_state(sb)}")
+        try:
+            sb.save_screenshot("login_cdp_failed.png")
+            print("📸 已保存 CDP 登录失败截图: login_cdp_failed.png")
+        except Exception:
+            pass
+        return False, current_url, current_title, login_error
+
+
 # 主流程
 def main():
     print("#" * 25)
@@ -674,17 +834,10 @@ def main():
 
         # ── 账号密码登录（唯一方式）──
         # bot-hosting 已废弃 SESSION_TOKEN / Discord OAuth 两种入口，密码是唯一稳定路径。
-        #
-        # 2026-12-23 站点改版，登录页变成「两步」：
-        #   首屏只有 <input id=email> + <button type=submit>Continue with email</button>，
-        #   **没有 password 字段**（HTML 里 password 出现 0 次）。
-        #   必须「先填邮箱 → 点 Continue → 页面才渲染密码框 → 填密码 → 再提交」。
-        # 而旧流程是「先点 Continue 展开表单 → 再填邮箱密码」，顺序正好相反 ——
-        #   没填邮箱就点 Continue，页面不会进入下一步，后续 input 报错 → 登录失败（#113）。
-        #
-        # 现改为自适应：页面上有密码框就直接填（兼容旧版）；
-        #   没有就先填邮箱 + 点 Continue，轮询等密码框出现再填。
-        if EMAIL and PASSWORD:
+        # 2026-12-24 起默认走 login_via_cdp()：登录验证全程使用 CDP，WebDriver 断开。
+        # 旧 UC 断连实现保留为排查开关，需要设置 USE_LEGACY_UC_LOGIN=true 才会执行。
+        if (EMAIL and PASSWORD
+                and os.environ.get("USE_LEGACY_UC_LOGIN", "false").lower() == "true"):
             print("🚀 启动浏览器...")
             try:
                 print("🌐 访问 https://bot-hosting.net/login")
@@ -859,6 +1012,11 @@ def main():
             except Exception as e:
                 login_error = f"{type(e).__name__}: {str(e)[:140]}"
                 print(f"❌ Password 登录过程异常: {login_error}")
+
+        elif EMAIL and PASSWORD:
+            print("🚀 启动浏览器...")
+            login_ok, current_url, current_title, login_error = login_via_cdp(sb)
+            print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error=login_error))
