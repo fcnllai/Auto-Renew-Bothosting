@@ -1006,7 +1006,13 @@ def render_turnstile_in_modal(sb) -> str:
                     return 'RENDER_THROW:' + String((er && er.message) || er).slice(0, 120);
                 }
                 window.__bh_ts_wid = wid;
-                return 'RENDERED:' + wid + ' boxKids=' + box.children.length + ' boxHtmlLen=' + (box.innerHTML || '').length;
+                var _rs = '';
+                try { _rs = String(window.turnstile.render).slice(0, 80); } catch (ee) {}
+                var _rl = -1;
+                try { _rl = window.turnstile.render.length; } catch (ee2) {}
+                return 'RENDERED:' + wid + ' boxKids=' + box.children.length
+                    + ' boxHtmlLen=' + (box.innerHTML || '').length
+                    + ' renderSrc=' + _rs + ' renderLen=' + _rl;
             } catch (e) {
                 return 'ERR:' + String((e && e.message) || e).slice(0, 120);
             }
@@ -1581,6 +1587,14 @@ def main():
             # 本地照此把等待拉到 90 秒，并且改用「主按钮是否可点」作为成功信号 ——
             # 因为 turnstile_token 在本站点永远是空串，不能拿它当判据。
             print("🔒 检测弹窗中的 Turnstile 验证...")
+            # 2026-12-24 实测：setTimezoneOverride 在页面导航/刷新后会丢失（弹窗阶段又变回 UTC）。
+            # 在弹窗前重设一次，让时区指纹保持一致。
+            try:
+                sb.execute_cdp_cmd("Emulation.setTimezoneOverride",
+                                   {"timezoneId": "America/New_York"})
+                print("🌏 弹窗阶段重新设置时区: America/New_York")
+            except Exception:
+                pass
             # 2026-12-24 B 方向：弹窗阶段的指纹诊断（确认时区/UA/WebGL 等是否保持一致）
             try:
                 print(f"🧬 弹窗阶段指纹: {collect_fingerprint(sb)}")
