@@ -112,11 +112,10 @@ def wait_turnstile_token(sb, timeout=10) -> str:
 
 
 def sync_turnstile_token_to_page(sb, tok: str) -> bool:
-    """把拿到的 Turnstile token 回填进页面表单的 cf-turnstile-response input。
+    """把已获得的 Turnstile token 同步到站点表单的隐藏 input。
 
-    2026-12-23：若用的是「新容器 render」拿到的 token，它写在新容器里的 input 上，
-    而站点提交时读的是它自己表单里那个 input（值为空 → 服务端判 token 无效）。
-    这里把 token 抄过去，保证站点能读到。
+    正常由站点自己的 widget 生成的 token 通常已经在 input 中；这里再写一次并
+    触发 input/change，兼容只更新 widget 内部状态、尚未同步表单字段的情况。
     """
     if not tok:
         return False
@@ -140,6 +139,62 @@ def sync_turnstile_token_to_page(sb, tok: str) -> bool:
     except Exception as e:
         print(f"⚠️ 回填 token 失败: {e}")
         return False
+
+
+def turnstile_page_state(sb) -> dict:
+    """区分「页面有验证容器」与「Cloudflare iframe 真的已创建」。"""
+    try:
+        state = sb.execute_script(r"""
+            var frames = document.querySelectorAll(
+                'iframe[src*="challenges.cloudflare.com"], '
+                + 'iframe[title*="Cloudflare"], iframe[src*="turnstile"]'
+            );
+            var marker = document.querySelector(
+                'input[name="cf-turnstile-response"], .cf-turnstile, [id*="cf-chl-widget"]'
+            );
+            return {
+                hasWidget: !!marker,
+                frameCount: frames.length,
+                anyFrameCount: document.querySelectorAll('iframe').length,
+                webdriver: navigator.webdriver === true,
+                readyState: document.readyState
+            };
+        """)
+        return state if isinstance(state, dict) else {}
+    except Exception:
+        return {}
+
+
+def log_turnstile_failure(sb, state: dict) -> None:
+    """控件未创建时留下一次有用的现场，不再重复打印相同点击日志。"""
+    print(f"🧪 Turnstile 最终状态: {state}")
+    try:
+        resources = sb.execute_script(r"""
+            var out = [];
+            var entries = performance.getEntriesByType('resource') || [];
+            for (var i = 0; i < entries.length; i++) {
+                if ((entries[i].name || '').indexOf('challenges.cloudflare') >= 0) {
+                    out.push(entries[i].name.slice(0, 100) + ' '
+                             + Math.round(entries[i].duration) + 'ms');
+                }
+            }
+            return out.slice(0, 8);
+        """)
+        print(f"🧪 Cloudflare 资源: {resources}")
+    except Exception as e:
+        print(f"⚠️ 资源诊断失败: {e}")
+    try:
+        logs = sb.driver.get_log('browser')
+        errors = [x for x in logs if x.get('level') in ('SEVERE', 'WARNING')]
+        for item in errors[-4:]:
+            print(f"🧪 console [{item.get('level')}] {item.get('message', '')[:400]}")
+    except Exception:
+        pass
+    try:
+        sb.save_screenshot("login_turnstile_failed.png")
+        print("📸 已保存登录验证现场: login_turnstile_failed.png")
+    except Exception:
+        pass
 
 
 # ── Turnstile 坐标点击（2026-12-16 借上游方案）──
@@ -615,6 +670,7 @@ def main():
             print(f"⚠️ 可达性探测异常: {e}")
 
         login_ok = False
+        login_error = "Password 登录失败"
 
         # ── 账号密码登录（唯一方式）──
         # bot-hosting 已废弃 SESSION_TOKEN / Discord OAuth 两种入口，密码是唯一稳定路径。
@@ -632,7 +688,12 @@ def main():
             print("🚀 启动浏览器...")
             try:
                 print("🌐 访问 https://bot-hosting.net/login")
-                sb.open("https://bot-hosting.net/login")
+                # 首屏加载时短暂断开 ChromeDriver，让站点脚本先独立初始化。
+                # 普通 sb.open() 会让驱动在整个加载阶段保持连接，新版 Turnstile
+                # 可能因此只生成隐藏 input，却始终不创建验证 iframe。
+                sb.driver.uc_open_with_reconnect(
+                    "https://bot-hosting.net/login", reconnect_time=5
+                )
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
 
@@ -661,11 +722,15 @@ def main():
                 if not sb.is_element_present('input[type="password"]'):
                     print("↪️ 两步式登录：先点 Continue with email，再等密码框")
                     try:
-                        # 优先按文案点，避免点到别的 submit（Discord/GitHub 入口是 <a>）
-                        if sb.is_element_present('button:contains("Continue with email")'):
-                            sb.click('button:contains("Continue with email")')
-                        else:
-                            sb.click('button[type="submit"]')
+                        # Continue 会动态创建密码框和 Turnstile。uc_click 先安排点击，
+                        # 再断开 ChromeDriver 8 秒；页面在无人接管的状态下完成初始化，
+                        # 随后自动重连。不要在这里改回普通 sb.click()。
+                        continue_selector = (
+                            'button:contains("Continue with email")'
+                            if sb.is_element_present('button:contains("Continue with email")')
+                            else 'button[type="submit"]'
+                        )
+                        sb.driver.uc_click(continue_selector, reconnect_time=8)
                     except Exception as e:
                         print(f"⚠️ 点 Continue with email 失败: {e}")
 
@@ -694,182 +759,71 @@ def main():
                 sb.input('input[type="password"]', PASSWORD)
                 sb.sleep(3)
 
-                # 登录页的 Turnstile：2026-12-23 实况 ——
-                #   「用 xdotool 点击 (540, 604)」→「未读到 token」→「提交」→ error=disconnect。
-                # 一次点击后只等 10 秒就提交，太急。
-                # 上游的做法是 solve_turnstile(timeout=90)：每 10 秒点一次，**等到 token 有值**
-                # 才继续（最多 6~9 次）。本地改为同样：轮询 token，期间反复点。
-                #
-                # 注意：2026-11-13 当时读到「无 token 也能登录成功」——那是旧站点的行为。
-                # 现在站点越来越严，disconnect 就是 Turnstile 没过。故这次以 token
-                # 为**尽力争取的目标**（有就等、没有也照常提交，不 hard gate）。
+                # 新版登录页必须让站点自己的 Turnstile 完成初始化。
+                # 不再手工 turnstile.render()：那只会再创建一个同样没有 iframe 的
+                # 空控件，还会污染站点原有 widget 状态。先看真实 frame，而不是只看
+                # window.turnstile / hidden input 是否存在。
                 tok = wait_turnstile_token(sb, timeout=8)
+                ts_state = turnstile_page_state(sb)
+                print(f"🧪 Turnstile 初始状态: {ts_state}")
 
-                # 2026-12-23 实况：window.turnstile 在、script 加载了、input 在，
-                # 但全页 iframe 列表为空 —— widget 没渲染出来。
-                # 上一版在这里加了「手动 turnstile.render」——副作用：
-                #   render 把原容器改了，后面 findWidget 就找不到控件了（日志里
-                #   「⚠️ 未找到 Turnstile 控件」从第 2 次点击开始出现）。
-                # 故这里改为**只读诊断**，不再动手 render：
-                #   - 打印容器 div 的 outerHTML（截断）→ 看清里面到底是什么
-                #   - 打印 window.turnstile 有哪些方法 / 能否拿到已存在的 widgetId
-                if not tok:
+                # Continue 后若仍只有空容器，给页面一次「无 ChromeDriver 连接」的
+                # 恢复窗口。浏览器和 JavaScript 不会关闭，10 秒后自动重连。
+                if (not tok and ts_state.get("hasWidget")
+                        and not ts_state.get("frameCount")):
+                    print("🔄 验证 iframe 未创建，断开驱动 10 秒让控件自行恢复...")
                     try:
-                        diag = sb.execute_script(r"""
-                            var out = {};
-                            out.tsApi = Object.keys(window.turnstile || {}).join(',');
-                            var el = document.querySelector('input[name="cf-turnstile-response"]');
-                            out.inputTag = el ? (el.outerHTML || '').slice(0, 120) : null;
-                            var box = null, cur = el ? el.parentElement : null;
-                            for (var k = 0; k < 6 && cur; k++) {
-                                var rr = cur.getBoundingClientRect();
-                                if (rr.width > 100 && rr.width < 600 && rr.height > 30 && rr.height < 140) { box = cur; break; }
-                                cur = cur.parentElement;
-                            }
-                            out.boxTag = box ? box.tagName.toLowerCase() : null;
-                            out.boxHtml = box ? (box.outerHTML || '').replace(/\s+/g, ' ').slice(0, 500) : null;
-                            out.boxKids = box ? box.children.length : -1;
-                            // 看 box 里有没有 .cf-turnstile 或 iframe（含隐藏的）
-                            out.hiddenIframes = box ? box.querySelectorAll('iframe').length : 0;
-                            out.cfWidgets = document.querySelectorAll('.cf-turnstile').length;
-                            // 2026-12-24 诊断：性能条目里有没有 challenges.cloudflare 的请求
-                            // （iframe 加载失败时这里能看到：有没有请求、耗时、是否完成）
-                            try {
-                                var es = performance.getEntriesByType('resource') || [];
-                                var cf = [];
-                                for (var i = 0; i < es.length; i++) {
-                                    if ((es[i].name || '').indexOf('challenges.cloudflare') >= 0) {
-                                        cf.push(es[i].name.slice(0, 80) + ' ' + Math.round(es[i].duration) + 'ms');
-                                    }
-                                }
-                                out.cfResources = cf.slice(0, 6);
-                            } catch (e3) { out.cfResources = ['ERR:' + e3]; }
-                            return out;
-                        """)
-                        print(f"🧪 诊断: tsApi={diag.get('tsApi')} cfWidgets={diag.get('cfWidgets')}")
-                        print(f"🧪 诊断: input={diag.get('inputTag')}")
-                        print(f"🧪 诊断: box=<{diag.get('boxTag')}> kids={diag.get('boxKids')} "
-                              f"hiddenIframes={diag.get('hiddenIframes')}")
-                        print(f"🧪 诊断: boxHtml={diag.get('boxHtml')}")
-                        print(f"🧪 诊断: challenges.cloudflare 资源: {diag.get('cfResources')}")
+                        sb.driver.reconnect(timeout=10)
+                        sb.wait_for_ready_state_complete()
                     except Exception as e:
-                        print(f"⚠️ 诊断异常: {e}")
-                    # 抓浏览器 console 日志 —— 若 SvelteKit 在 hydration 时报错、
-                    # 或 Turnstile 初始化失败，这里能看到（定位「widget 为何不渲染」）
-                    try:
-                        logs = sb.driver.get_log('browser')
-                        errs = [l for l in logs if l.get('level') in ('SEVERE', 'WARNING')]
-                        print(f"🧪 console 错误 {len(errs)} 条:")
-                        for l in errs[:6]:
-                            # 之前只截 160 字，最关键的后半截（"origin ... is null"）被切掉了
-                            print(f"   [{l.get('level')}] {l.get('message')[:500]}")
-                            if l.get('source'):
-                                print(f"      来源: {l.get('source')}  行号: {l.get('lineNumber')}")
-                    except Exception as e:
-                        print(f"⚠️ 抓 console 日志失败: {e}")
-
-                    # 用 CDP Page.getFrameTree 查页面里**所有 frame**（含跨域 / 已脱离 DOM 的）
-                    # 比 querySelector('iframe') 更全面 —— 2026-12-24 看到
-                    # console 报 postMessage origin 不匹配（iframe origin 是 bot-hosting.net
-                    # 而不是 challenges.cloudflare.com）→ iframe 可能 while 加载失败时
-                    # 保持 about:blank。frame tree 能直接告诉我们有没有 Cloudflare 的 frame。
-                    try:
-                        ft = sb.driver.execute_cdp_cmd('Page.getFrameTree', {})
-                        urls = []
-                        def _walk(node):
-                            if not node:
-                                return
-                            f = node.get('frame', {})
-                            u = f.get('url', '')
-                            if u:
-                                urls.append(u[:90])
-                            for ch in node.get('childFrames', []):
-                                _walk(ch)
-                        _walk(ft.get('frameTree'))
-                        print(f"🧪 CDP frameTree ({len(urls)}):")
-                        for u in urls[:10]:
-                            print(f"   → {u}")
-                    except Exception as e:
-                        print(f"⚠️ CDP getFrameTree 失败: {e}")
-
+                        raise RuntimeError(f"Turnstile 断连恢复失败: {e}") from e
+                    tok = wait_turnstile_token(sb, timeout=8)
+                    ts_state = turnstile_page_state(sb)
+                    print(f"🧪 Turnstile 恢复后状态: {ts_state}")
                 ts_attempts = 0
-                if not tok:
-                    # 尝试「换新容器」重新 render Turnstile。
-                    # 原因：原容器（div 300x72）里的 iframe 已失败/被移掉（console 报
-                    # postMessage origin null）。给它换个干净的新 div 试一次。
-                    # ⚠️ 上一轮（第六轮）在**原容器**上 render 导致后续找不到控件
-                    # （原因：render 改写了原容器的内容）。换**新容器**可避开这问题。
-                    try:
-                        rr = sb.execute_script(r"""
-                            var out = (function() {
-                                if (!window.turnstile || !window.turnstile.render) return 'NO_TS_JS';
-                                var sk = null;
-                                var d = document.querySelector('[data-sitekey]');
-                                if (d) sk = d.getAttribute('data-sitekey');
-                                if (!sk) {
-                                    for (var nm in window) {
-                                        if (nm.indexOf('__sveltekit_') === 0) {
-                                            try {
-                                                var e = window[nm] && window[nm].env;
-                                                if (e && e.PUBLIC_TURNSTILE_SITE_KEY) { sk = e.PUBLIC_TURNSTILE_SITE_KEY; break; }
-                                            } catch (x) {}
-                                        }
-                                    }
-                                }
-                                if (!sk) return 'NO_SITEKEY';
-                                var box = document.createElement('div');
-                                box.id = 'ts-new-box';
-                                box.style.cssText = 'position:fixed;left:10px;top:10px;z-index:99999;width:300px;height:70px;';
-                                document.body.appendChild(box);
-                                try {
-                                    var wid = window.turnstile.render(box, {sitekey: sk});
-                                    return 'RENDER2:' + wid;
-                                } catch (e2) { return 'ERR2:' + e2; }
-                            })();
-                            return out;
-                        """)
-                        print(f"🔧 新容器 render 尝试 → {rr}")
-                        if isinstance(rr, str) and rr.startswith('RENDER2'):
-                            tok = wait_turnstile_token(sb, timeout=8)
-                            if tok:
-                                print(f"✅ 新容器 token 就绪（长度 {len(tok)}）")
-                                # 新容器拿到的 token 得抄进站点表单的 input，否则站点读不到
-                                sync_turnstile_token_to_page(sb, tok)
-                    except Exception as e:
-                        print(f"⚠️ 新容器 render 异常: {e}")
 
-                if not tok:
-                    deadline = time.time() + 90
-                    while time.time() < deadline:
+                # 只有真实 Cloudflare iframe 存在时才点击。空 div 点多少次都不会
+                # 产生 token，反而增加风控信号。正常交互最多 4 次、约 45 秒。
+                if not tok and ts_state.get("frameCount"):
+                    deadline = time.time() + 45
+                    while time.time() < deadline and ts_attempts < 4:
+                        ts_state = turnstile_page_state(sb)
+                        if not ts_state.get("frameCount"):
+                            break
                         ts_attempts += 1
                         clicked = click_turnstile_by_xdotool(sb)
                         if not clicked:
                             try:
                                 sb.uc_gui_click_captcha()
                             except Exception as e:
-                                print(f"⚠️ 第 {ts_attempts} 次 uc_gui_click_captcha 出错: {e}")
-                        # 点完等 10 秒再看 token（对齐上游 10s + 抖动）
-                        tok = wait_turnstile_token(sb, timeout=10)
+                                print(f"⚠️ 第 {ts_attempts} 次备用点击出错: {e}")
+                        tok = wait_turnstile_token(sb, timeout=8)
                         if tok:
-                            print(f"✅ 第 {ts_attempts} 次点击后 token 就绪（长度 {len(tok)}）")
+                            print(f"✅ 第 {ts_attempts} 次真实点击后 token 就绪")
                             break
-                        print(f"⏳ 第 {ts_attempts} 次点击后仍未读到 token，继续")
+                        print(f"⏳ 第 {ts_attempts} 次点击后仍未读到 token")
+                    ts_state = turnstile_page_state(sb)
+
                 if tok:
                     print(f"✅ Turnstile token 就绪（{tok[:10]}… 长度 {len(tok)}）")
-                    # 统一回填：无论 token 来自新容器还是别的来源，都抄进站点表单的 input
                     sync_turnstile_token_to_page(sb, tok)
+                elif ts_state.get("hasWidget") and not ts_state.get("frameCount"):
+                    # 这种现场已经连续多次得到 error=disconnect。空容器提交没有
+                    # 意义，直接留下截图与真实状态，避免把问题误报到账号/密码上。
+                    log_turnstile_failure(sb, ts_state)
+                    raise RuntimeError(
+                        "Turnstile 验证 iframe 未创建；已停止无效提交。"
+                        "若断连恢复后仍复现，需更换更干净的出口或运行环境"
+                    )
+                elif ts_state.get("frameCount"):
+                    print("⚠️ iframe 存在但未读到 token，保留一次真实提交以验证服务端结果")
                 else:
-                    print("ℹ️ 90 秒内仍未读到 token —— 仍继续提交（尽力而为，不 hard gate）")
-
-                # 移除之前为「新容器 render」插入的临时 div，避免挡住 submit 按钮
-                try:
-                    sb.execute_script("var e=document.getElementById('ts-new-box'); if(e) e.remove();")
-                except Exception:
-                    pass
+                    print("ℹ️ 页面未要求 Turnstile，直接提交登录")
 
                 sb.sleep(1)
-                sb.click('button[type="submit"]')
-                print("🖱️ 提交登录按钮")
+                # 提交同样安排在断连窗口内执行，避免登录请求触发新的环境检测。
+                sb.driver.uc_click('button[type="submit"]', reconnect_time=6)
+                print("🖱️ 提交登录按钮（UC 断连模式）")
                 sb.sleep(6)
                 sb.wait_for_ready_state_complete()
 
@@ -903,10 +857,11 @@ def main():
                             pass
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                login_error = f"{type(e).__name__}: {str(e)[:140]}"
+                print(f"❌ Password 登录过程异常: {login_error}")
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+            send_telegram_message(format_notification("❌ 登录失败", error=login_error))
             return
 
         sb.sleep(2)
