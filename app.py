@@ -931,7 +931,8 @@ def render_turnstile_in_modal(sb) -> str:
             sitekey = "0x4AAAAAADQmbqPdInKayDXc"
             print("ℹ️ 弹窗 sitekey 改用站点公开固定值兜底: 0x4AAAAAADQmbqPdInKayDXc")
 
-        ret = sb.execute_script(r"""
+        # sitekey 直接嵌进 JS 字符串（不用 execute_script 的 arguments 传参）
+        js = r"""
             try {
                 if (!window.turnstile || typeof window.turnstile.render !== 'function') {
                     return 'NO_API';
@@ -952,7 +953,7 @@ def render_turnstile_in_modal(sb) -> str:
                 var wid = null;
                 try {
                     wid = window.turnstile.render(box, {
-                        sitekey: arguments[0],
+                        sitekey: '__SITEKEY__',
                         appearance: 'always',
                         execution: 'render',
                         callback: function(tok) {
@@ -970,11 +971,12 @@ def render_turnstile_in_modal(sb) -> str:
                     return 'RENDER_THROW:' + String((er && er.message) || er).slice(0, 120);
                 }
                 window.__bh_ts_wid = wid;
-                return 'RENDERED:' + wid;
+                return 'RENDERED:' + wid + ' boxKids=' + box.children.length + ' boxHtmlLen=' + (box.innerHTML || '').length;
             } catch (e) {
                 return 'ERR:' + String((e && e.message) || e).slice(0, 120);
             }
-        """, sitekey)
+        """.replace("__SITEKEY__", sitekey)
+        ret = sb.execute_script(js)
         return str(ret)
     except Exception as e:
         return f"ERR:{e}"
@@ -1503,6 +1505,16 @@ def main():
                     try:
                         st = turnstile_page_state(sb)
                         print(f"🧪 弹窗 Turnstile 状态: {st}")
+                        # 读 render 的错误回调：Cloudflare 可能已经报了错（如 600010 invalid sitekey）
+                        try:
+                            cberr = sb.execute_script(
+                                "return window.__bh_ts_err || '';")
+                            if cberr:
+                                print(f"🧪 Turnstile error-callback: {cberr}")
+                            else:
+                                print("🧪 Turnstile error-callback: (未触发)")
+                        except Exception:
+                            pass
                         if st.get("frameCount"):
                             print("🧪 弹窗 Turnstile iframe 已出现")
                     except Exception:
