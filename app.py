@@ -11,22 +11,24 @@ from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 登录邮箱,同时也是通知用的账户标识
-PASSWORD      = os.environ.get("PASSWORD") or ""        # bot-hosting 账号密码,唯一登录方式(密码不过期)
+PASSWORD      = os.environ.get("PASSWORD") or ""        # bot-hosting 账号密码（密码登录已被 Turnstile 挡死，仅作回落）
+SESSION_TOKEN = os.environ.get("SESSION_TOKEN") or ""   # 手动登录后从浏览器导出的会话 Cookie 值（路径 B）
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
 
 # 登录前提校验。
-# 2026-10-21 上游「Add Password login; Remove Discord token login」，注释写明
-# 「密码不过期，唯一登录方式」。2026-11-13 本仓库实测 SESSION_TOKEN 与 Discord OAuth
-# 同时失效 —— 不是 token 过期，是站点把这两个入口拆了。
-# 故彻底移除两种旧登录方式，不再维护，只留 EMAIL + PASSWORD。
-if not (EMAIL and PASSWORD):
-    print("❌ 未配置 EMAIL 或 PASSWORD，无法登录，脚本终止。")
-    print("   EMAIL 必须是 bot-hosting 的登录邮箱；PASSWORD 是账户密码。")
+# 2026-12-24：密码登录在 GitHub Actions 的 CI 浏览器里被 Cloudflare Turnstile 卡死
+# （预热、render、execute 全试过，token 永为 0，提交即 error=disconnect）。
+# 现实可行的是「路径 B」：普通浏览器手动登录后导出会话 Cookie，注入后直接进账单页。
+# 故改为：优先 SESSION_TOKEN（Cookie 注入），没有才用 EMAIL + PASSWORD 回落。
+if not (SESSION_TOKEN or (EMAIL and PASSWORD)):
+    print("❌ 未配置 SESSION_TOKEN，也没有 EMAIL+PASSWORD，无法登录，脚本终止。")
+    print("   推荐：手动登录 bot-hosting 后导出会话 Cookie，填到 SESSION_TOKEN。")
+    print("   回落：EMAIL + PASSWORD（密码登录可能被 Turnstile 拦截）。")
     sys.exit(1)
 
 # 记录本次登录方式（用于通知）
-_LOGIN_METHOD = "Password"
+_LOGIN_METHOD = "Cookie" if SESSION_TOKEN else "Password"
 
 # 站点基础配置
 BASE_URL = "https://bot-hosting.net"
@@ -794,6 +796,68 @@ def cdp_render_turnstile(sb) -> str:
         return f"ERR:{e}"
 
 
+def login_via_cookie(sb) -> tuple[bool, str, str, str]:
+    """路径 B：注入手动登录后导出的会话 Cookie，跳过登录表单直接进账单页。
+
+    SESSION_TOKEN 值来自普通浏览器：F12 → Application → Cookies → bot-hosting.net
+    → 找会话 Cookie（上游老版本用的是 session_token）。值是敏感凭据，放 GitHub Secret。
+    返回：(login_ok, current_url, current_title, login_error)
+    """
+    current_url, current_title = "", ""
+    try:
+        print("🍪 路径 B：用 SESSION_TOKEN 注入 Cookie 跳过登录表单")
+        print("🌐 先打开首页建立域名上下文")
+        sb.open("https://bot-hosting.net/")
+        sb.wait_for_ready_state_complete()
+        sb.sleep(2)
+
+        # 注入会话 Cookie（上游老版本用的名字就是 session_token）
+        try:
+            sb.add_cookie({
+                "name": "session_token",
+                "value": SESSION_TOKEN,
+                "domain": "bot-hosting.net",
+                "path": "/",
+            })
+            print("🍪 已注入 Cookie: session_token")
+        except Exception as e:
+            print(f"⚠️ 注入 session_token 失败: {e}")
+
+        # 直接访问账单页确认登录态
+        for path in BILLINGS_PATHS:
+            print(f"🌐 访问 {BASE_URL}{path} ...")
+            sb.open(BASE_URL + path)
+            sb.wait_for_ready_state_complete()
+            sb.sleep(3)
+            current_url = sb.get_current_url()
+            current_title = sb.get_page_title()
+            print(f"📝 当前URL: {current_url}, Title: {current_title}")
+            if "billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                print("✅ Cookie 登录成功，已进入账单页")
+                return True, current_url, current_title, ""
+
+        # 没进账单页：记录失败快照
+        try:
+            sb.save_screenshot("login_cookie_result.png")
+            print("📸 已保存 Cookie 登录结果截图: login_cookie_result.png")
+        except Exception:
+            pass
+        error = "Cookie 注入后仍未到达账单页（SESSION_TOKEN 可能已过期或名字不对）"
+        m_err = re.search(r"[?&]error=([^&]+)", current_url)
+        if m_err:
+            error = f"Cookie 注入后返回 error={m_err.group(1)}"
+        return False, current_url, current_title, error
+    except Exception as e:
+        login_error = f"{type(e).__name__}: {str(e)[:180]}"
+        try:
+            current_url = sb.get_current_url()
+            current_title = sb.get_page_title()
+        except Exception:
+            pass
+        print(f"❌ Cookie 登录异常: {login_error}")
+        return False, current_url, current_title, login_error
+
+
 def login_via_cdp(sb) -> tuple[bool, str, str, str]:
     """用 CDP 完成密码登录；确认到账单页后恢复 WebDriver 给续期流程使用。
 
@@ -1021,11 +1085,19 @@ def main():
         login_ok = False
         login_error = "Password 登录失败"
 
-        # ── 账号密码登录（唯一方式）──
+        # ── 路径 B：Cookie 注入（优先）──
+        # 2026-12-24：密码登录在 CI 浏览器里被 Turnstile 卡死（token 永为 0）。
+        # 手动浏览器登录后导出会话 Cookie，填 SESSION_TOKEN 注入即可跳过登录表单。
+        if SESSION_TOKEN:
+            print("🚀 启动浏览器...")
+            login_ok, current_url, current_title, login_error = login_via_cookie(sb)
+            print(f"📝 当前URL: {current_url}, Title: {current_title}")
+
+        # ── 回落：账号密码登录 ──
         # bot-hosting 已废弃 SESSION_TOKEN / Discord OAuth 两种入口，密码是唯一稳定路径。
         # 2026-12-24 起默认走 login_via_cdp()：登录验证全程使用 CDP，WebDriver 断开。
         # 旧 UC 断连实现保留为排查开关，需要设置 USE_LEGACY_UC_LOGIN=true 才会执行。
-        if (EMAIL and PASSWORD
+        if (not login_ok and EMAIL and PASSWORD
                 and os.environ.get("USE_LEGACY_UC_LOGIN", "false").lower() == "true"):
             print("🚀 启动浏览器...")
             try:
@@ -1202,7 +1274,7 @@ def main():
                 login_error = f"{type(e).__name__}: {str(e)[:140]}"
                 print(f"❌ Password 登录过程异常: {login_error}")
 
-        elif EMAIL and PASSWORD:
+        elif not login_ok and EMAIL and PASSWORD:
             print("🚀 启动浏览器...")
             login_ok, current_url, current_title, login_error = login_via_cdp(sb)
             print(f"📝 当前URL: {current_url}, Title: {current_title}")
