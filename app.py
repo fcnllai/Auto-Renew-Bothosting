@@ -884,7 +884,11 @@ def render_turnstile_in_modal(sb) -> str:
         except Exception:
             sitekey = None
         if not sitekey:
-            return "NO_SITEKEY"
+            # 账单页的 SvelteKit env 不暴露 window.PUBLIC_TURNSTILE_SITE_KEY（实测 NO_SITEKEY），
+            # 但 sitekey 是站点公开固定值（登录页 HTML 里可读到），同一站点同一个。
+            # 硬编码兜底，优先级排在动态发现之后。
+            sitekey = "0x4AAAAAADQmbqPdInKayDXc"
+            print("ℹ️ 弹窗 sitekey 改用站点公开固定值兜底: 0x4AAAAAADQmbqPdInKayDXc")
 
         ret = sb.execute_script(r"""
             try {
@@ -1456,13 +1460,16 @@ def main():
                     # 给 Cloudflare 时间对这个新 widget 签发 token / 建立 iframe
                     time.sleep(8)
                     try:
-                        if turnstile_page_state(sb).get("frameCount"):
+                        st = turnstile_page_state(sb)
+                        print(f"🧪 弹窗 Turnstile 状态: {st}")
+                        if st.get("frameCount"):
                             print("🧪 弹窗 Turnstile iframe 已出现")
                     except Exception:
                         pass
 
             turnstile_passed = False
-            if wait_turnstile_token(sb, timeout=8):
+            # render 后 token 可能晚一点才到，给一个稍长的轮询窗口
+            if wait_turnstile_token(sb, timeout=20):
                 turnstile_passed = True
                 print("✅ 弹窗 Turnstile token 已就绪（无需点击）")
             else:
