@@ -656,9 +656,11 @@ def cdp_turnstile_state(sb) -> dict:
                 tokenLen: response ? (response.value || '').length : 0,
                 webdriver: navigator.webdriver === true,
                 readyState: document.readyState,
+                cookieCount: document.cookie ? document.cookie.split(';').length : 0,
                 sitekey: widget ? (widget.getAttribute('data-sitekey') || null) : null,
                 appearance: widget ? (widget.getAttribute('data-appearance') || null) : null,
                 execution: widget ? (widget.getAttribute('data-execution') || null) : null,
+                srcSitekey: (document.documentElement.outerHTML.match(/0x4AAAAAAA[0-9A-Za-z_-]+/) || [null])[0],
                 tsApi: window.turnstile ? Object.keys(window.turnstile).join(',') : null
             };
         })()""")
@@ -715,8 +717,27 @@ def login_via_cdp(sb) -> tuple[bool, str, str, str]:
     current_url, current_title = "", ""
     try:
         print("🐙 登录阶段启用 CDP 隐身模式（WebDriver 断开）")
+        # 2026-12-24：直接冷启动进 /login 时 Cloudflare 不签发 Turnstile token
+        # （webdriver=False 也无 iframe，说明不是 WebDriver 标志问题）。
+        # 手动浏览器能成功是因为先经过了首页等页面建立了正常会话 Cookie。
+        # 因此先访问首页预热，再进登录页，让 Cloudflare 看到的是"正常浏览后登录"。
+        sb.activate_cdp_mode(BASE_URL + "/")
+        sb.sleep(6)
+        preheat = cdp_turnstile_state(sb)
+        print(f"🏠 首页预热完成: cookieCount={preheat.get('cookieCount')} "
+              f"readyState={preheat.get('readyState')}")
+
         sb.activate_cdp_mode("https://bot-hosting.net/login")
         sb.sleep(4)
+        # 预热后若登录页仍未渲染出 Turnstile 容器，刷新一次重新触发渲染
+        warmup_state = cdp_turnstile_state(sb)
+        if warmup_state.get("hasWidget") and not warmup_state.get("frameCount"):
+            print("🔁 登录页已加载但 Turnstile 未渲染，刷新一次重试")
+            try:
+                sb.cdp.reload(ignore_cache=True)
+            except Exception:
+                sb.activate_cdp_mode("https://bot-hosting.net/login")
+            sb.sleep(6)
 
         if not sb.is_element_present('input[type="email"]'):
             raise RuntimeError("登录页未出现邮箱输入框")
