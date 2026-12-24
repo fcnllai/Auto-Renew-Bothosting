@@ -858,6 +858,83 @@ def login_via_cookie(sb) -> tuple[bool, str, str, str]:
         return False, current_url, current_title, login_error
 
 
+def render_turnstile_in_modal(sb) -> str:
+    """在续期弹窗里显式 render 一个 Turnstile widget（弹窗容器是空 div 时的补救）。
+
+    与登录页同一类问题：弹窗里的 [id*="cf-chl"] 容器是 356x71 的空 div，里面
+    没有 iframe（全页 iframe 清单只有广告 / about:blank / (no src)）。
+    xdotool 点空 div 自然无效。这里用站点 env 里的 sitekey 调 turnstile.render()
+    把 widget 真正挂到弹窗容器上，再让原有的 xdotool 点击流程去点它。
+    返回：RENDERED:<id> / ALREADY / NO_SITEKEY / NO_API / ERR:...
+    """
+    try:
+        sitekey = None
+        try:
+            sitekey = sb.execute_script(r"""
+                try {
+                    var env = window.PUBLIC_TURNSTILE_SITE_KEY || null;
+                    if (env) return env;
+                } catch (e0) {}
+                var el = document.querySelector('[data-sitekey]');
+                if (el) return el.getAttribute('data-sitekey');
+                var m = String(document.documentElement.outerHTML)
+                    .match(/0x4AAAAAAA[0-9A-Za-z_-]+/);
+                return m ? m[0] : null;
+            """)
+        except Exception:
+            sitekey = None
+        if not sitekey:
+            return "NO_SITEKEY"
+
+        ret = sb.execute_script(r"""
+            try {
+                if (!window.turnstile || typeof window.turnstile.render !== 'function') {
+                    return 'NO_API';
+                }
+                var box = document.querySelector('[id*="cf-chl"]');
+                if (!box) {
+                    box = document.createElement('div');
+                    box.id = 'bh-renew-ts-box';
+                    box.className = 'cf-turnstile';
+                    box.style.cssText = 'position:fixed;left:20px;bottom:20px;z-index:2147483000;';
+                    (document.body || document.documentElement).appendChild(box);
+                }
+                // 已有 iframe 就别重复渲染
+                if (box.querySelector('iframe')) return 'ALREADY';
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                if (inp && inp.value) return 'ALREADY_TOKEN';
+                box.innerHTML = '';
+                var wid = null;
+                try {
+                    wid = window.turnstile.render(box, {
+                        sitekey: arguments[0],
+                        appearance: 'always',
+                        execution: 'render',
+                        callback: function(tok) {
+                            try {
+                                window.__bh_ts_token = tok;
+                                var i = document.querySelector('input[name="cf-turnstile-response"]');
+                                if (i) { i.value = tok; i.dispatchEvent(new Event('input', {bubbles:true})); }
+                            } catch (ee) {}
+                        },
+                        'error-callback': function(err) {
+                            window.__bh_ts_err = String(err);
+                        }
+                    });
+                } catch (er) {
+                    return 'RENDER_THROW:' + String((er && er.message) || er).slice(0, 120);
+                }
+                window.__bh_ts_wid = wid;
+                return 'RENDERED:' + wid;
+            } catch (e) {
+                return 'ERR:' + String((e && e.message) || e).slice(0, 120);
+            }
+        """, sitekey)
+        return str(ret)
+    except Exception as e:
+        return f"ERR:{e}"
+
+
 def login_via_cdp(sb) -> tuple[bool, str, str, str]:
     """用 CDP 完成密码登录；确认到账单页后恢复 WebDriver 给续期流程使用。
 
@@ -1366,6 +1443,24 @@ def main():
             # 本地照此把等待拉到 90 秒，并且改用「主按钮是否可点」作为成功信号 ——
             # 因为 turnstile_token 在本站点永远是空串，不能拿它当判据。
             print("🔒 检测弹窗中的 Turnstile 验证...")
+
+            # 2026-12-24：弹窗里的 Turnstile 容器是 356x71 的空 div，里面没有 iframe
+            # （全页 iframe 只有广告 / about:blank）。和登录页同一类问题：widget 没渲染。
+            # xdotool 点空 div 无效。这里先用站点 env 里的 sitekey 显式 render 出
+            # 真 widget，再走原来的 xdotool 点击循环。
+            # 注意：已能拿到 token（无感验证通过）就不需要 render。
+            if not wait_turnstile_token(sb, timeout=8):
+                render_ret = render_turnstile_in_modal(sb)
+                print(f"🔧 弹窗显式 render Turnstile → {render_ret}")
+                if render_ret.startswith("RENDERED"):
+                    # 给 Cloudflare 时间对这个新 widget 签发 token / 建立 iframe
+                    time.sleep(8)
+                    try:
+                        if turnstile_page_state(sb).get("frameCount"):
+                            print("🧪 弹窗 Turnstile iframe 已出现")
+                    except Exception:
+                        pass
+
             turnstile_passed = False
             if wait_turnstile_token(sb, timeout=8):
                 turnstile_passed = True
