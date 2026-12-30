@@ -1430,12 +1430,13 @@ def solve_turnstile_click(sb, timeout=120, tag="Turnstile") -> bool:
                                    {"timezoneId": _IP_TZ})
             except Exception:
                 pass
-            # 组件是否已经渲染（有 iframe / 可见容器才点）
+            # 2026-12-30：只认「真的有 iframe」才算渲染——空 div（300x72 空容器）不算，
+            # 否则会像今天这样 8 轮空点（tier0~3 跑了 8 次，其实 iframe 一直是 []）。
             rendered = False
             try:
                 rendered = bool(sb.execute_script(
                     "return document.querySelector("
-                    "'iframe[src*=\"challenges.cloudflare.com\"], .cf-turnstile, [id*=\"cf-chl\"]')"
+                    "'iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
                     " !== null;"))
             except Exception:
                 pass
@@ -2046,27 +2047,39 @@ def main():
                             ensure_no_ad(sb)
                     except Exception:
                         pass
-                    clicked = False
+                    # 2026-12-30：只有真的有 Turnstile iframe 才点（空 div 点了也白点）。
+                    rendered = False
                     try:
-                        if tier == 0:
-                            sb.uc_gui_click_captcha()
-                            clicked = True
-                            print(f"🖱️ 第 {attempt} 轮 tier0: uc_gui_click_captcha")
-                        elif tier == 1:
-                            if hasattr(sb, "cdp") and hasattr(sb.cdp, "solve_captcha"):
-                                sb.cdp.solve_captcha()
+                        rendered = bool(sb.execute_script(
+                            "return document.querySelector("
+                            "'iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
+                            " !== null;"))
+                    except Exception:
+                        pass
+                    clicked = False
+                    if rendered:
+                        try:
+                            if tier == 0:
+                                sb.uc_gui_click_captcha()
                                 clicked = True
-                                print(f"🖱️ 第 {attempt} 轮 tier1: cdp.solve_captcha")
-                        elif tier == 2:
-                            clicked = click_turnstile_by_xdotool(sb)
-                            print(f"🖱️ 第 {attempt} 轮 tier2: xdotool = {clicked}")
-                        else:
-                            if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-                                sb.cdp.click_captcha()
-                                clicked = True
-                                print(f"🖱️ 第 {attempt} 轮 tier3: cdp.click_captcha")
-                    except Exception as e:
-                        print(f"⚠️ 第 {attempt} 轮 tier{tier} 点击出错: {e}")
+                                print(f"🖱️ 第 {attempt} 轮 tier0: uc_gui_click_captcha")
+                            elif tier == 1:
+                                if hasattr(sb, "cdp") and hasattr(sb.cdp, "solve_captcha"):
+                                    sb.cdp.solve_captcha()
+                                    clicked = True
+                                    print(f"🖱️ 第 {attempt} 轮 tier1: cdp.solve_captcha")
+                            elif tier == 2:
+                                clicked = click_turnstile_by_xdotool(sb)
+                                print(f"🖱️ 第 {attempt} 轮 tier2: xdotool = {clicked}")
+                            else:
+                                if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+                                    sb.cdp.click_captcha()
+                                    clicked = True
+                                    print(f"🖱️ 第 {attempt} 轮 tier3: cdp.click_captcha")
+                        except Exception as e:
+                            print(f"⚠️ 第 {attempt} 轮 tier{tier} 点击出错: {e}")
+                    else:
+                        print(f"⏳ 弹窗 Turnstile iframe 尚未渲染，不盲点，等待...")
                     # 点完等「基础间隔 + 随机抖动」，再回轮询
                     time.sleep(10 + random.uniform(0, 3))
                     if time.time() >= deadline:
