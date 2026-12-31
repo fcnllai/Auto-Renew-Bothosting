@@ -1430,17 +1430,30 @@ def solve_turnstile_click(sb, timeout=120, tag="Turnstile") -> bool:
                                    {"timezoneId": _IP_TZ})
             except Exception:
                 pass
-            # 2026-12-30：只认「真的有 iframe」才算渲染——空 div（300x72 空容器）不算，
-            # 否则会像今天这样 8 轮空点（tier0~3 跑了 8 次，其实 iframe 一直是 []）。
-            rendered = False
+            # 2026-12-31 纠正：上一轮把「必须真有 iframe 才点」的门加得太死 ——
+            # 结果登录页 iframe 一直没渲染（frameCount=0），90 秒里一次都没点。
+            # 而 12-29 成功那次：tier0（uc_gui_click_captcha）/ tier1（cdp.solve_captcha）
+            # **在没有 iframe 的情况下也能成功**（它们内部自己找 captcha）。
+            # 所以：只要有「环节容器」（.cf-turnstile / [id*=cf-chl] / input）就允许 tier0/1/3；
+            # 只有 tier2（xdotool 坐标点击）确实需要 iframe 才有效。
+            has_widget = False
             try:
-                rendered = bool(sb.execute_script(
+                has_widget = bool(sb.execute_script(
+                    "return document.querySelector("
+                    "'input[name=\"cf-turnstile-response\"], .cf-turnstile, [id*=\"cf-chl\"], "
+                    "iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
+                    " !== null;"))
+            except Exception:
+                pass
+            has_iframe = False
+            try:
+                has_iframe = bool(sb.execute_script(
                     "return document.querySelector("
                     "'iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
                     " !== null;"))
             except Exception:
                 pass
-            if rendered:
+            if has_widget:
                 tier = attempts % 4
                 attempts += 1
                 try:
@@ -1452,8 +1465,11 @@ def solve_turnstile_click(sb, timeout=120, tag="Turnstile") -> bool:
                             sb.cdp.solve_captcha()
                             print(f"🖱️ 第 {clicks} 轮 tier1: cdp.solve_captcha")
                     elif tier == 2:
-                        click_turnstile_by_xdotool(sb)
-                        print(f"🖱️ 第 {clicks} 轮 tier2: xdotool")
+                        if has_iframe:
+                            click_turnstile_by_xdotool(sb)
+                            print(f"🖱️ 第 {clicks} 轮 tier2: xdotool")
+                        else:
+                            print(f"⏳ 第 {clicks} 轮 tier2 跳过：没有 iframe，xdotool 不可用")
                     else:
                         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
                             sb.cdp.click_captcha()
@@ -2047,17 +2063,27 @@ def main():
                             ensure_no_ad(sb)
                     except Exception:
                         pass
-                    # 2026-12-30：只有真的有 Turnstile iframe 才点（空 div 点了也白点）。
-                    rendered = False
+                    # 2026-12-31 纠正：同登录路径 —— 只要「有容器」就允许 tier0/1/3；
+                    # 只有 tier2（xdotool 坐标点击）需要真的有 iframe。
+                    has_widget = False
                     try:
-                        rendered = bool(sb.execute_script(
+                        has_widget = bool(sb.execute_script(
+                            "return document.querySelector("
+                            "'input[name=\"cf-turnstile-response\"], .cf-turnstile, [id*=\"cf-chl\"], "
+                            "iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
+                            " !== null;"))
+                    except Exception:
+                        pass
+                    has_iframe = False
+                    try:
+                        has_iframe = bool(sb.execute_script(
                             "return document.querySelector("
                             "'iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"turnstile\"]')"
                             " !== null;"))
                     except Exception:
                         pass
                     clicked = False
-                    if rendered:
+                    if has_widget:
                         try:
                             if tier == 0:
                                 sb.uc_gui_click_captcha()
@@ -2069,8 +2095,11 @@ def main():
                                     clicked = True
                                     print(f"🖱️ 第 {attempt} 轮 tier1: cdp.solve_captcha")
                             elif tier == 2:
-                                clicked = click_turnstile_by_xdotool(sb)
-                                print(f"🖱️ 第 {attempt} 轮 tier2: xdotool = {clicked}")
+                                if has_iframe:
+                                    clicked = click_turnstile_by_xdotool(sb)
+                                    print(f"🖱️ 第 {attempt} 轮 tier2: xdotool = {clicked}")
+                                else:
+                                    print(f"⏳ 第 {attempt} 轮 tier2 跳过：没有 iframe，xdotool 不可用")
                             else:
                                 if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
                                     sb.cdp.click_captcha()
@@ -2079,7 +2108,7 @@ def main():
                         except Exception as e:
                             print(f"⚠️ 第 {attempt} 轮 tier{tier} 点击出错: {e}")
                     else:
-                        print(f"⏳ 弹窗 Turnstile iframe 尚未渲染，不盲点，等待...")
+                        print(f"⏳ 弹窗 Turnstile 容器尚未渲染，不盲点，等待...")
                     # 点完等「基础间隔 + 随机抖动」，再回轮询
                     time.sleep(10 + random.uniform(0, 3))
                     if time.time() >= deadline:
